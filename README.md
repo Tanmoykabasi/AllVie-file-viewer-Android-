@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/app-icon.svg" alt="AllVie App Icon" width="128" height="128" />
+  <img src="app_icon.svg" alt="AllVie App Icon" width="128" height="128" />
   <h1>AllVie v4.0</h1>
   <p><strong>Universal Offline Android Document, PDF, Spreadsheet & PowerPoint Reader</strong></p>
   <p>
