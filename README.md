@@ -1,11 +1,10 @@
 <div align="center">
   <img src="app_icon.svg" alt="AllVie app icon" width="128" height="128" />
   <h1>AllVie v4.1 📁</h1>
-  <p><strong>Offline Android reader for PDFs, documents, spreadsheets, and presentations</strong></p>
+  <p><strong>Android reader for PDFs, documents, spreadsheets, and presentations</strong></p>
   <p>
     <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-1E5EFF?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="Minimum Android version: 8.0 (API 26)" />
     <img src="https://img.shields.io/badge/Version-4.1-16A34A?style=for-the-badge" alt="Version 4.1" />
-    <img src="https://img.shields.io/badge/Offline-Local%20viewing-EA580C?style=for-the-badge" alt="Offline file viewing" />
   </p>
 </div>
 
