@@ -21,19 +21,18 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.style.AbsoluteSizeSpan
 import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
-import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import android.util.LruCache
 import android.util.Xml
+import com.allvie.app.util.DocumentLimits
+import com.allvie.app.util.OfficeZipLimits
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
-import java.util.zip.ZipInputStream
 import javax.inject.Inject
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -43,11 +42,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.apache.poi.hslf.usermodel.HSLFAutoShape
-import org.apache.poi.hslf.usermodel.HSLFPictureShape
-import org.apache.poi.hslf.usermodel.HSLFSlideShow
-import org.apache.poi.hslf.usermodel.HSLFTable
-import org.apache.poi.hslf.usermodel.HSLFTextShape
+import org.apache.poi.hslf.usermodel.HSLFSlideShowImpl
+import org.apache.poi.poifs.filesystem.POIFSFileSystem
 import org.apache.poi.openxml4j.opc.OPCPackage
 import org.apache.poi.openxml4j.opc.PackagePart
 import org.apache.poi.openxml4j.opc.PackagingURIHelper
@@ -57,16 +53,12 @@ import org.xmlpull.v1.XmlPullParser
 class PoiSlideBitmapRenderer @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    private val renderDir: File = File(context.cacheDir, "presentation_render_cache_v4").apply { mkdirs() }
+    private val renderDir: File = File(context.cacheDir, "presentation_render_cache_v13").apply { mkdirs() }
 
+    // Values are shared with UI consumers. Eviction only releases the cache's reference;
+    // recycling here would invalidate bitmaps still displayed by Compose.
     private val bitmapCache = object : LruCache<String, Bitmap>(bitmapCacheKb()) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
-
-        override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
-            if (evicted && oldValue !== newValue && !oldValue.isRecycled) {
-                oldValue.recycle()
-            }
-        }
     }
 
     suspend fun readSlideCount(
@@ -112,6 +104,10 @@ class PoiSlideBitmapRenderer @Inject constructor(
             } else {
                 renderPptxSlide(uri, safePosition, safeWidth, safeHeight)
             }
+        } catch (failure: IOException) {
+            throw failure
+        } catch (failure: IllegalStateException) {
+            throw failure
         } catch (_: Throwable) {
             runCatching {
                 renderUnsupportedSlide(
@@ -181,7 +177,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
     }
 
     private fun extractPptxSlideWithPoi(uri: Uri, position: Int): SlideExtraction {
-        val input = openInputStream(uri) ?: return SlideExtraction.unsupported()
+        val input = ByteArrayInputStream(validateOfficeArchive(uri))
         var packageHandle: OPCPackage? = null
 
         return try {
@@ -190,7 +186,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
 
             val presentationBytes = readPartOrNull(openedPackage, "/ppt/presentation.xml", MAX_SLIDE_XML_BYTES)
             val size = parsePresentationSize(presentationBytes)
-            val themeColors = parseThemeColors(openedPackage)
+            val themeBytes = readDefaultTheme(openedPackage)
+            val themeColors = parseThemeColors(themeBytes)
 
             val slidePart = resolveSlidePart(openedPackage, presentationBytes, position)
                 ?: return SlideExtraction.unsupported()
@@ -198,13 +195,17 @@ class PoiSlideBitmapRenderer @Inject constructor(
             val layoutPart = findRelatedPartByTypeSuffix(slidePart, "/slideLayout")
             val masterPart = layoutPart?.let { findRelatedPartByTypeSuffix(it, "/slideMaster") }
                 ?: findRelatedPartByTypeSuffix(slidePart, "/slideMaster")
+            val masterTheme = masterPart?.let { findRelatedPartByTypeSuffix(it, "/theme") }
+            val fontTheme = PptxFontTheme.parse(if (masterTheme != null && masterTheme.partName.name != "/ppt/theme/theme1.xml") {
+                readPartBytes(masterTheme, MAX_SLIDE_XML_BYTES)
+            } else themeBytes)
 
             val masterPlaceholders = mutableMapOf<String, PlaceholderSpec>()
             val masterDecorElements = mutableListOf<RenderElement>()
             var inheritedBackground: SlideBackground? = null
 
             if (masterPart != null) {
-                val masterXml = runCatching { readPartBytes(masterPart, MAX_SLIDE_XML_BYTES) }.getOrNull()
+                val masterXml = readPartBytes(masterPart, MAX_SLIDE_XML_BYTES)
                 if (masterXml != null) {
                     val masterImages = extractPptxImages(masterPart)
                     val masterParsed = parsePptxSlideXml(
@@ -213,6 +214,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
                         imagesByRelationship = masterImages,
                         slideSize = size,
                         themeColors = themeColors,
+                        fontTheme = fontTheme,
                         inheritedPlaceholders = emptyMap(),
                         isMasterOrLayout = true
                     )
@@ -229,7 +231,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
             var showMasterShapesOnLayout = true
 
             if (layoutPart != null) {
-                val layoutXml = runCatching { readPartBytes(layoutPart, MAX_SLIDE_XML_BYTES) }.getOrNull()
+                val layoutXml = readPartBytes(layoutPart, MAX_SLIDE_XML_BYTES)
                 if (layoutXml != null) {
                     val layoutImages = extractPptxImages(layoutPart)
                     val layoutParsed = parsePptxSlideXml(
@@ -238,6 +240,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
                         imagesByRelationship = layoutImages,
                         slideSize = size,
                         themeColors = themeColors,
+                        fontTheme = fontTheme,
                         inheritedPlaceholders = masterPlaceholders,
                         isMasterOrLayout = true
                     )
@@ -261,6 +264,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
                 imagesByRelationship = imagesByRelationship,
                 slideSize = size,
                 themeColors = themeColors,
+                fontTheme = fontTheme,
                 inheritedPlaceholders = layoutPlaceholders,
                 isMasterOrLayout = false
             )
@@ -281,6 +285,10 @@ class PoiSlideBitmapRenderer @Inject constructor(
                 elements = combinedElements,
                 unsupported = slideParsed.unsupported && combinedElements.isEmpty()
             )
+        } catch (failure: IOException) {
+            throw failure
+        } catch (failure: IllegalStateException) {
+            throw failure
         } catch (_: Throwable) {
             SlideExtraction.unsupported()
         } finally {
@@ -300,13 +308,11 @@ class PoiSlideBitmapRenderer @Inject constructor(
 
         if (presentationPart != null && presentationBytes != null) {
             val orderedRelIds = parseOrderedSlideRelIds(presentationBytes)
-            if (position in orderedRelIds.indices) {
-                val relId = orderedRelIds[position]
-                val rel = runCatching { presentationPart.getRelationship(relId) }.getOrNull()
-                if (rel != null) {
-                    val related = runCatching { presentationPart.getRelatedPart(rel) }.getOrNull()
-                    if (related != null) return related
-                }
+            if (orderedRelIds != null) {
+                val relId = orderedRelIds.getOrNull(position) ?: return null
+                val relation = presentationPart.getRelationship(relId) ?: return null
+                if (relation.targetMode != TargetMode.INTERNAL || !relation.relationshipType.endsWith("/slide")) return null
+                return presentationPart.getRelatedPart(relation)
             }
         }
 
@@ -332,23 +338,24 @@ class PoiSlideBitmapRenderer @Inject constructor(
         return allSlideParts.getOrNull(position)
     }
 
-    private fun parseOrderedSlideRelIds(presentationBytes: ByteArray): List<String> {
+    private fun parseOrderedSlideRelIds(presentationBytes: ByteArray): List<String>? {
+        val parser = Xml.newPullParser()
+        parser.setInput(ByteArrayInputStream(presentationBytes), null)
+        var listDepth = -1
         val relIds = mutableListOf<String>()
-        runCatching {
-            val parser = Xml.newPullParser()
-            parser.setInput(ByteArrayInputStream(presentationBytes), null)
-            var event = parser.eventType
-            while (event != XmlPullParser.END_DOCUMENT) {
-                if (event == XmlPullParser.START_TAG && localName(parser.name) == "sldId") {
-                    val rId = parser.attr("id")
-                    if (!rId.isNullOrBlank()) {
-                        relIds.add(rId)
-                    }
-                }
-                event = parser.next()
+        while (parser.next() != XmlPullParser.END_DOCUMENT) {
+            if (parser.eventType == XmlPullParser.END_TAG && parser.depth == listDepth) return relIds
+            if (parser.eventType != XmlPullParser.START_TAG) continue
+            if (parser.depth == 2 && localName(parser.name) == "sldIdLst") listDepth = parser.depth
+            if (listDepth >= 0 && parser.depth == listDepth + 1 && localName(parser.name) == "sldId") {
+                val relationship = parser.getAttributeValue("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")
+                    ?: parser.getAttributeValue("http://purl.oclc.org/ooxml/officeDocument/relationships", "id")
+                // Preserve a broken entry's position instead of silently substituting a different slide.
+                relIds.add(relationship.orEmpty())
+                check(relIds.size <= MAX_SLIDES) { "Presentation exceeds the $MAX_SLIDES slide limit." }
             }
         }
-        return relIds
+        return null
     }
 
     private fun findRelatedPartByTypeSuffix(sourcePart: PackagePart, suffix: String): PackagePart? {
@@ -363,7 +370,13 @@ class PoiSlideBitmapRenderer @Inject constructor(
         return null
     }
 
-    private fun parseThemeColors(openedPackage: OPCPackage): Map<String, Int> {
+    private fun readDefaultTheme(openedPackage: OPCPackage): ByteArray? =
+        readPartOrNull(openedPackage, "/ppt/theme/theme1.xml", MAX_SLIDE_XML_BYTES)
+            ?: openedPackage.parts.firstOrNull {
+                it.partName.name.startsWith("/ppt/theme/theme") && it.partName.name.endsWith(".xml")
+            }?.let { readPartBytes(it, MAX_SLIDE_XML_BYTES) }
+
+    private fun parseThemeColors(themeBytes: ByteArray?): Map<String, Int> {
         val map = mutableMapOf(
             "dk1" to Color.rgb(18, 18, 18),
             "lt1" to Color.WHITE,
@@ -378,13 +391,6 @@ class PoiSlideBitmapRenderer @Inject constructor(
             "hlink" to Color.rgb(5, 99, 193),
             "folhlink" to Color.rgb(149, 79, 114)
         )
-
-        val themeBytes = readPartOrNull(openedPackage, "/ppt/theme/theme1.xml", MAX_SLIDE_XML_BYTES)
-            ?: runCatching {
-                openedPackage.parts.firstOrNull {
-                    it.partName.name.startsWith("/ppt/theme/theme") && it.partName.name.endsWith(".xml")
-                }?.let { readPartBytes(it, MAX_SLIDE_XML_BYTES) }
-            }.getOrNull()
 
         if (themeBytes != null) {
             runCatching {
@@ -432,168 +438,113 @@ class PoiSlideBitmapRenderer @Inject constructor(
         return map
     }
 
-    private fun countLegacyPptSlides(uri: Uri): Int {
-        val input = openInputStream(uri) ?: return 0
-        var slideShow: HSLFSlideShow? = null
-        return try {
-            val opened = HSLFSlideShow(input)
-            slideShow = opened
-            opened.slides.size.coerceAtLeast(1)
-        } catch (_: Throwable) {
-            1
-        } finally {
-            runCatching { slideShow?.close() }
-            runCatching { input.close() }
+    private fun countLegacyPptSlides(uri: Uri): Int =
+        withLegacyPresentation(uri) { show ->
+            countLegacyStaticSlides(show).also { check(it <= MAX_SLIDES) { "Presentation exceeds the $MAX_SLIDES slide limit." } }
         }
-    }
 
-    private fun extractLegacyPptWithPoi(uri: Uri, position: Int): SlideExtraction {
-        val input = openInputStream(uri) ?: return SlideExtraction.unsupported()
-        var slideShow: HSLFSlideShow? = null
-
-        return try {
-            val openedSlideShow = HSLFSlideShow(input)
-            slideShow = openedSlideShow
-            val slideWidthEmu = DEFAULT_SLIDE_WIDTH_EMU
-            val slideHeightEmu = DEFAULT_SLIDE_HEIGHT_EMU
-
-            val slides = runCatching { openedSlideShow.slides }.getOrDefault(emptyList())
-            val slide = slides.getOrNull(position) ?: slides.firstOrNull()
-            val elements = mutableListOf<RenderElement>()
-
-            if (slide != null) {
-                val marginX = slideWidthEmu / 14
-                val usableWidth = slideWidthEmu - (marginX * 2)
-                var currentY = slideHeightEmu / 12
-
-                for (shape in slide.shapes) {
-                    when (shape) {
-                        is HSLFPictureShape -> {
-                            val bytes = runCatching { shape.pictureData?.data }.getOrNull()
-                            if (bytes != null && bytes.isNotEmpty()) {
-                                val boxH = slideHeightEmu / 3
-                                val rect = EmuRect(
-                                    x = marginX,
-                                    y = currentY.coerceAtMost(slideHeightEmu - boxH),
-                                    width = usableWidth,
-                                    height = boxH
-                                )
-                                elements += RenderElement.Image(
-                                    rect = rect,
-                                    image = ImagePayload(bytes, shape.pictureData?.contentType)
-                                )
-                                currentY += boxH + (slideHeightEmu / 30)
-                            }
-                        }
-                        is HSLFTable -> {
-                            val rows = mutableListOf<MutableTableRow>()
-                            val numRows = runCatching { shape.numberOfRows }.getOrDefault(0)
-                            val numCols = runCatching { shape.numberOfColumns }.getOrDefault(0)
-                            val boxH = (slideHeightEmu / 2).coerceAtLeast(1L)
-                            val rect = EmuRect(
-                                x = marginX,
-                                y = currentY.coerceAtMost(slideHeightEmu - boxH),
-                                width = usableWidth,
-                                height = boxH
-                            )
-                            for (r in 0 until numRows) {
-                                val rowCells = mutableListOf<MutableTableCell>()
-                                for (c in 0 until numCols) {
-                                    val cell = runCatching { shape.getCell(r, c) }.getOrNull()
-                                    val cellText = cell?.text.orEmpty().trim()
-                                    rowCells += MutableTableCell(
-                                        text = StringBuilder(cellText),
-                                        paragraphs = if (cellText.isNotEmpty()) {
-                                            mutableListOf(
-                                                TextParagraphData(
-                                                    runs = listOf(TextRunData(text = cellText, fontSize = 14f))
-                                                )
-                                            )
-                                        } else {
-                                            mutableListOf()
-                                        }
-                                    )
-                                }
-                                rows += MutableTableRow(height = rect.height / numRows.coerceAtLeast(1), cells = rowCells)
-                            }
-                            if (rows.isNotEmpty()) {
-                                elements += RenderElement.Table(
-                                    rect = rect,
-                                    rows = rows,
-                                    columnWidths = List(numCols.coerceAtLeast(1)) { rect.width / numCols.coerceAtLeast(1) }
-                                )
-                                currentY += boxH + (slideHeightEmu / 30)
-                            }
-                        }
-                        is HSLFTextShape -> {
-                            val rawText = runCatching { shape.text }.getOrNull().orEmpty().trim()
-                            if (rawText.isNotBlank()) {
-                                val isFirst = elements.isEmpty()
-                                val boxH = if (isFirst) slideHeightEmu / 5 else slideHeightEmu / 4
-                                val rect = EmuRect(
-                                    x = marginX,
-                                    y = currentY.coerceAtMost(slideHeightEmu - boxH),
-                                    width = usableWidth,
-                                    height = boxH
-                                )
-                                elements += RenderElement.ShapeWithText(
-                                    rect = rect,
-                                    preset = if (shape is HSLFAutoShape) "rect" else null,
-                                    text = rawText,
-                                    paragraphs = rawText.lines().map { line ->
-                                        TextParagraphData(
-                                            runs = listOf(
-                                                TextRunData(
-                                                    text = line,
-                                                    fontSize = if (isFirst) 26f else 18f,
-                                                    isBold = isFirst
-                                                )
-                                            )
-                                        )
-                                    }
-                                )
-                                currentY += boxH + (slideHeightEmu / 36)
-                            }
-                        }
+    private fun extractLegacyPptWithPoi(uri: Uri, position: Int): SlideExtraction =
+        withLegacyPresentation(uri) { show ->
+            val layout = readLegacySlideStaticLayout(show, position, MAX_IMAGE_BYTES, MAX_IMAGES_PER_LEGACY_SLIDE, MAX_SLIDES)
+                ?: return@withLegacyPresentation SlideExtraction.unsupported()
+            fun LegacySlideRect.emu() = EmuRect(x, y, width, height)
+            fun LegacySlideImage.payload() = ImagePayload(bytes, contentType)
+            fun align(value: String?) = when (value) {
+                "CENTER" -> TextAlignMode.CENTER
+                "RIGHT" -> TextAlignMode.END
+                else -> TextAlignMode.START
+            }
+            fun anchor(value: String?) = when (value) {
+                "MIDDLE" -> VerticalAnchor.CENTER
+                "BOTTOM" -> VerticalAnchor.BOTTOM
+                else -> VerticalAnchor.TOP
+            }
+            fun pointSize(points: Float) = points * 960f * 12_700f / layout.widthEmu
+            fun paragraphs(text: String, styles: List<LegacySlideTextRun>, size: Float, family: String?,
+                bold: Boolean, italic: Boolean, color: Int, alignment: TextAlignMode): List<TextParagraphData> {
+                var start = 0
+                var index = 0
+                return text.lineSequence().map { line ->
+                    val end = start + line.length
+                    val runs = mutableListOf<TextRunData>()
+                    while (index < styles.size && styles[index].end <= start) index++
+                    var offset = start
+                    fun fallback(first: Int, last: Int) {
+                        if (last > first) runs += TextRunData(text.substring(first, last), pointSize(size), family,
+                            isBold = bold, isItalic = italic, color = color)
                     }
-                }
+                    while (index < styles.size && styles[index].start < end) {
+                        val style = styles[index]
+                        val first = maxOf(offset, style.start)
+                        val last = minOf(end, style.end)
+                        fallback(offset, first)
+                        if (last > first) runs += TextRunData(text.substring(first, last), pointSize(style.fontSize),
+                            style.fontFamily ?: family, isBold = style.isBold, isItalic = style.isItalic, color = style.textColor)
+                        offset = maxOf(offset, last)
+                        if (style.end > end) break
+                        index++
+                    }
+                    fallback(offset, end)
+                    start = end + 1
+                    TextParagraphData(runs, alignment)
+                }.toList()
             }
-
-            if (elements.isEmpty()) {
-                val pictures = runCatching {
-                    openedSlideShow.pictureData
-                        .take(MAX_IMAGES_PER_LEGACY_SLIDE)
-                        .mapNotNull { picture ->
-                            val bytes = runCatching { picture.data }.getOrNull()
-                            if (bytes == null || bytes.isEmpty()) null else ImagePayload(bytes, picture.contentType)
-                        }
-                }.getOrDefault(emptyList())
-
-                pictures.forEachIndexed { index, payload ->
-                    elements += RenderElement.Image(
-                        rect = EmuRect(
-                            x = slideWidthEmu / 10,
-                            y = (slideHeightEmu / 6) + (index * slideHeightEmu / 4),
-                            width = slideWidthEmu - (slideWidthEmu / 5),
-                            height = slideHeightEmu / 5
-                        ),
-                        image = payload
+            val background = when (val source = layout.background) {
+                is LegacySlideBackground.Solid -> SlideBackground.Solid(source.color)
+                is LegacySlideBackground.Gradient -> SlideBackground.Gradient(source.colors, source.angleDeg)
+                is LegacySlideBackground.Image -> SlideBackground.Image(source.image.payload())
+            }
+            val elements = layout.elements.map { element ->
+                val rect = element.rect.emu()
+                val transforms = element.transforms.map { DrawingTransform(it.rect.emu(), it.rotation, it.flipH, it.flipV, it.scaleRatio) }
+                when (element) {
+                    is LegacySlideElement.Shape -> RenderElement.ShapeWithText(
+                        rect, preset = element.preset, fillColor = element.fillColor, strokeColor = element.strokeColor,
+                        strokeWidthEmu = element.strokeWidthEmu, isDashedStroke = element.isDashedStroke,
+                        text = element.text, fontSize = pointSize(element.fontSize), fontFamily = element.fontFamily, isBold = element.isBold,
+                        paragraphs = paragraphs(element.text, element.textRuns, element.fontSize, element.fontFamily,
+                            element.isBold, element.isItalic, element.textColor, align(element.align)),
+                        textColor = element.textColor, align = align(element.align), verticalAnchor = anchor(element.verticalAnchor),
+                        transforms = transforms
                     )
+                    is LegacySlideElement.Picture -> RenderElement.Image(rect, element.image.payload(),
+                        element.crop?.let { CropFractions(it.left, it.top, it.right, it.bottom) }, element.strokeColor, element.strokeWidthEmu,
+                        transforms = transforms)
+                    is LegacySlideElement.Table -> RenderElement.Table(rect, element.rows.map { row ->
+                        MutableTableRow(row.height, row.cells.mapTo(mutableListOf()) { cell ->
+                            MutableTableCell(text = StringBuilder(cell.text), fillColor = cell.fillColor, textColor = cell.textColor,
+                                fontSize = pointSize(cell.fontSize), textAlign = align(cell.align), verticalAnchor = anchor(cell.verticalAnchor),
+                                gridSpan = cell.colSpan, rowSpan = cell.rowSpan, isMergedContinuation = cell.hMerge || cell.vMerge,
+                                borders = cell.borders.entries.associateTo(mutableMapOf()) { (side, border) ->
+                                    TableBorderSide.valueOf(side.name) to TableCellBorder(border.widthEmu, border.color, border.dash)
+                                },
+                                paragraphs = paragraphs(cell.text, cell.textRuns, cell.fontSize, cell.fontFamily,
+                                    cell.isBold, cell.isItalic, cell.textColor, align(cell.align)).toMutableList())
+                        })
+                    }, element.columnWidths, transforms, style = TableStyle(legacy = true))
+                    is LegacySlideElement.Line -> RenderElement.Connector(rect, element.color, element.strokeWidthEmu,
+                        element.hasStartArrow, element.hasEndArrow, element.isDashed, element.flipH, element.flipV, transforms)
                 }
             }
+            SlideExtraction(layout.widthEmu, layout.heightEmu, background, elements, unsupported = false)
+        }
 
-            SlideExtraction(
-                slideWidthEmu = slideWidthEmu,
-                slideHeightEmu = slideHeightEmu,
-                background = SlideBackground.Solid(Color.WHITE),
-                elements = elements,
-                unsupported = elements.isEmpty()
-            )
-        } catch (_: Throwable) {
-            SlideExtraction.unsupported()
+    private fun <T> withLegacyPresentation(uri: Uri, read: (HSLFSlideShowImpl) -> T): T {
+        val local = if (uri.scheme.equals("file", ignoreCase = true)) uri.path?.let(::File) else null
+        val staged = if (local == null) File.createTempFile("presentation-", ".ppt", context.cacheDir) else null
+        try {
+            if (staged != null) {
+                (openInputStream(uri) ?: throw IOException("Unable to open presentation file.")).use { input ->
+                    staged.outputStream().use { output -> DocumentLimits.copy(input, output, DocumentLimits.MAX_DOCUMENT_BYTES) }
+                }
+            }
+            val file = local ?: requireNotNull(staged)
+            if (file.length() > DocumentLimits.MAX_DOCUMENT_BYTES) throw IOException("Presentation exceeds the document size limit.")
+            return POIFSFileSystem(file, true).use { filesystem ->
+                HSLFSlideShowImpl(filesystem.root).use(read)
+            }
         } finally {
-            runCatching { slideShow?.close() }
-            runCatching { input.close() }
+            staged?.delete()
         }
     }
 
@@ -607,8 +558,10 @@ class PoiSlideBitmapRenderer @Inject constructor(
             if (relationship.targetMode != TargetMode.INTERNAL) continue
 
             val relatedPart = runCatching { slidePart.getRelatedPart(relationship) }.getOrNull() ?: continue
-            val bytes = runCatching { readPartBytes(relatedPart, MAX_IMAGE_BYTES) }.getOrNull()
-            if (bytes != null && bytes.isNotEmpty()) {
+            val isSvg = relatedPart.contentType.equals("image/svg+xml", ignoreCase = true)
+            if (isSvg && relatedPart.size > PptxSvgRenderer.MAX_INPUT_BYTES.toLong()) continue
+            val bytes = readPartBytes(relatedPart, MAX_IMAGE_BYTES)
+            if (bytes.isNotEmpty() && (!isSvg || bytes.size <= PptxSvgRenderer.MAX_INPUT_BYTES)) {
                 images[relationship.id] = ImagePayload(bytes, relatedPart.contentType)
             }
         }
@@ -622,6 +575,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
         imagesByRelationship: Map<String, ImagePayload>,
         slideSize: SlideSize,
         themeColors: Map<String, Int>,
+        fontTheme: PptxFontTheme = PptxFontTheme(),
         inheritedPlaceholders: Map<String, PlaceholderSpec>,
         isMasterOrLayout: Boolean
     ): ParsedSlideXml {
@@ -652,7 +606,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
         var insideDefRPr = false
         var insideBackground = false
         var insideLine = false
-        var insideCellBorder = false
+        var cellPropertiesDepth = 0
+        var currentCellBorder: TableCellBorder? = null
         var insideGradientFill = false
         var insideCustGeom = false
         var currentCustomPath: MutableCustomPath? = null
@@ -671,6 +626,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
         var showMasterSp = true
         var unsupported = false
         var fallbackBodyPlaceholderCounter = 0
+
+        fun tableFlag(name: String) = parser.attr(name).let { it == "1" || it.equals("true", ignoreCase = true) }
 
         fun commitPendingColor(color: Int) {
             if (insideGradientFill) {
@@ -697,9 +654,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
                 ColorTarget.BULLET -> Unit
                 ColorTarget.SHAPE_FILL -> currentShape?.fillColor = color
                 ColorTarget.STROKE -> currentShape?.strokeColor = color
-                ColorTarget.CELL_BORDER -> {
-                    currentCell?.borderColor = color
-                }
+                ColorTarget.CELL_BORDER -> currentCellBorder?.color = color
                 ColorTarget.CELL_FILL -> currentCell?.fillColor = color
                 null -> Unit
             }
@@ -754,8 +709,14 @@ class PoiSlideBitmapRenderer @Inject constructor(
                                     currentShape?.rotationDeg = rotDeg
                                     TransformTarget.SHAPE
                                 }
-                                currentGraphic != null -> TransformTarget.GRAPHIC
-                                groupStack.isNotEmpty() -> TransformTarget.GROUP
+                                currentGraphic != null -> {
+                                    currentGraphic?.apply { rotation = rotDeg; this.flipH = flipH; this.flipV = flipV }
+                                    TransformTarget.GRAPHIC
+                                }
+                                groupStack.isNotEmpty() -> {
+                                    groupStack.last().apply { rotation = rotDeg; this.flipH = flipH; this.flipV = flipV }
+                                    TransformTarget.GROUP
+                                }
                                 else -> TransformTarget.NONE
                             }
                         }
@@ -864,15 +825,21 @@ class PoiSlideBitmapRenderer @Inject constructor(
                             if (w != null) currentShape?.strokeWidthEmu = w
                             colorTarget = ColorTarget.STROKE
                         }
-                        "lnL", "lnR", "lnT", "lnB" -> {
-                            if (currentCell != null) {
-                                insideCellBorder = true
+                        "lnL", "lnR", "lnT", "lnB", "lnTlToBr", "lnBlToTr" -> {
+                            if (cellPropertiesDepth > 0 && parser.depth == cellPropertiesDepth + 1) {
+                                val border = TableCellBorder(widthEmu = parser.attr("w")?.toLongOrNull()?.takeIf { it >= 0L })
+                                // Keep diagonal line fills out of the cell fill; only orthogonal lines are drawn.
+                                currentCellBorder = border
+                                TableBorderSide.entries.firstOrNull { it.tag == name }?.let { side ->
+                                    currentCell?.borders?.set(side, border)
+                                }
                                 colorTarget = ColorTarget.CELL_BORDER
                             }
                         }
-                        "prstDash" -> if (insideLine) {
+                        "prstDash" -> {
                             val dashVal = parser.attr("val").orEmpty().lowercase(Locale.ROOT)
-                            currentShape?.isDashedStroke = dashVal.isNotEmpty() && dashVal != "solid"
+                            if (insideLine) currentShape?.isDashedStroke = dashVal.isNotEmpty() && dashVal != "solid"
+                            currentCellBorder?.dash = dashVal
                         }
                         "noFill" -> {
                             when {
@@ -880,8 +847,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
                                     currentShape?.hasNoStroke = true
                                     currentShape?.strokeColor = null
                                 }
-                                insideCellBorder -> Unit
-                                currentCell != null && !insideTextStyle -> {
+                                currentCellBorder != null -> currentCellBorder?.color = Color.TRANSPARENT
+                                currentCell != null && cellPropertiesDepth > 0 && parser.depth == cellPropertiesDepth + 1 -> {
                                     currentCell?.fillColor = Color.TRANSPARENT
                                 }
                                 currentShape != null && !insideTextStyle -> {
@@ -893,9 +860,18 @@ class PoiSlideBitmapRenderer @Inject constructor(
                         "headEnd" -> currentShape?.hasStartArrow = parser.attr("type").orEmpty().let { it.isNotEmpty() && it != "none" }
                         "tailEnd" -> currentShape?.hasEndArrow = parser.attr("type").orEmpty().let { it.isNotEmpty() && it != "none" }
                         "tbl" -> if (currentGraphic != null) currentTable = MutableTable()
+                        "tblPr" -> currentTable?.style = TableStyle(
+                            firstRow = tableFlag("firstRow"),
+                            lastRow = tableFlag("lastRow"),
+                            firstCol = tableFlag("firstCol"),
+                            lastCol = tableFlag("lastCol"),
+                            bandRows = tableFlag("bandRow"),
+                            bandCols = tableFlag("bandCol"),
+                            accent = themeColors["accent1"]
+                        )
                         "gridCol" -> currentTable?.columnWidths?.add(parser.attr("w")?.toLongOrNull() ?: 0L)
-                        "tr" -> currentRow = MutableTableRow(height = parser.attr("h")?.toLongOrNull() ?: 0L)
-                        "tc" -> {
+                        "tr" -> if (currentTable != null) currentRow = MutableTableRow(height = parser.attr("h")?.toLongOrNull() ?: 0L)
+                        "tc" -> if (currentRow != null) {
                             val gridSpan = parser.attr("gridSpan")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
                             val rowSpan = parser.attr("rowSpan")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
                             val hMerge = parser.attr("hMerge").let { it == "1" || it.equals("true", ignoreCase = true) }
@@ -907,6 +883,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
                             )
                         }
                         "tcPr" -> if (currentCell != null) {
+                            cellPropertiesDepth = parser.depth
                             currentCell?.verticalAnchor = parseVerticalAnchor(parser.attr("anchor"))
                             colorTarget = ColorTarget.CELL_FILL
                         }
@@ -926,8 +903,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
                                 colorTarget == ColorTarget.BULLET -> ColorTarget.BULLET
                                 insideTextStyle -> ColorTarget.TEXT
                                 insideLine -> ColorTarget.STROKE
-                                insideCellBorder -> ColorTarget.CELL_BORDER
-                                currentCell != null -> ColorTarget.CELL_FILL
+                                currentCellBorder != null -> ColorTarget.CELL_BORDER
+                                cellPropertiesDepth > 0 && parser.depth == cellPropertiesDepth + 1 -> ColorTarget.CELL_FILL
                                 currentShape != null -> ColorTarget.SHAPE_FILL
                                 else -> null
                             }
@@ -939,7 +916,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
                                     bgGradientStops.clear()
                                     ColorTarget.BACKGROUND
                                 }
-                                currentCell != null && !insideCellBorder && !insideTextStyle -> ColorTarget.CELL_FILL
+                                cellPropertiesDepth > 0 && parser.depth == cellPropertiesDepth + 1 -> ColorTarget.CELL_FILL
                                 currentShape != null && !insideLine && !insideTextStyle -> {
                                     currentShape?.gradientColors?.clear()
                                     ColorTarget.SHAPE_FILL
@@ -1036,13 +1013,13 @@ class PoiSlideBitmapRenderer @Inject constructor(
                             }
                         }
                         "latin", "ea", "cs" -> if (insideTextStyle) {
-                            val typeface = parser.attr("typeface")
-                            if (!typeface.isNullOrBlank() && !typeface.startsWith("+")) {
-                                currentRunStyle.fontFamily = typeface
-                                if (insideDefRPr || currentShape?.defaultFontFamily == null) {
-                                    currentShape?.defaultFontFamily = typeface
+                            val family = parser.attr("typeface")?.let(fontTheme::resolve)
+                            if (family != null && (name == "latin" || currentRunStyle.fontFamily == null)) {
+                                currentRunStyle.fontFamily = family
+                                if (insideDefRPr) {
+                                    currentShape?.defaultFontFamily = family
+                                    currentCell?.fontFamily = family
                                 }
-                                currentCell?.fontFamily = typeface
                             }
                         }
                         "blip" -> {
@@ -1052,6 +1029,9 @@ class PoiSlideBitmapRenderer @Inject constructor(
                             } else if (currentShape != null) {
                                 currentShape?.imageRelationshipId = relId
                             }
+                        }
+                        "svgBlip" -> if (parser.namespace == "http://schemas.microsoft.com/office/drawing/2016/SVG/main") {
+                            currentShape?.svgRelationshipId = parser.attr("embed")
                         }
                         "srcRect" -> if (currentShape != null) {
                             val l = (parser.attr("l")?.toFloatOrNull() ?: 0f) / 100_000f
@@ -1179,11 +1159,14 @@ class PoiSlideBitmapRenderer @Inject constructor(
                             insideLine = false
                             colorTarget = null
                         }
-                        "lnL", "lnR", "lnT", "lnB" -> {
-                            insideCellBorder = false
-                            colorTarget = null
+                        "lnL", "lnR", "lnT", "lnB", "lnTlToBr", "lnBlToTr" -> {
+                            if (cellPropertiesDepth > 0 && parser.depth == cellPropertiesDepth + 1) {
+                                currentCellBorder = null
+                                colorTarget = null
+                            }
                         }
                         "tcPr" -> {
+                            cellPropertiesDepth = 0
                             colorTarget = null
                         }
                         "rPr", "defRPr", "endParaRPr" -> {
@@ -1209,7 +1192,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
                                         groupStack = groupStack,
                                         slideSize = slideSize,
                                         inherited = inherited,
-                                        bodyIndex = fallbackBodyPlaceholderCounter
+                                        bodyIndex = fallbackBodyPlaceholderCounter,
+                                        fontTheme = fontTheme
                                     )?.let(elements::add)
                                 }
                             }
@@ -1232,18 +1216,23 @@ class PoiSlideBitmapRenderer @Inject constructor(
                             val graphic = currentGraphic
                             if (graphic != null) {
                                 val frameRect = transformEmuRect(graphic.toRect().withFallback(slideSize), groupStack)
+                                val transforms = groupStack.drawingTransforms() + listOfNotNull(
+                                    DrawingTransform.create(frameRect, graphic.rotation, graphic.flipH, graphic.flipV, groupStack.scaleRatio())
+                                )
                                 when {
                                     table != null && table.rows.isNotEmpty() -> {
                                         elements += RenderElement.Table(
                                             rect = frameRect,
                                             rows = table.rows.toList(),
-                                            columnWidths = table.columnWidths.toList()
+                                            columnWidths = table.columnWidths.toList(),
+                                            transforms = transforms,
+                                            style = table.style
                                         )
                                     }
                                     !graphic.chartRelId.isNullOrBlank() -> {
                                         val chartElem = parseChartElement(slidePart, graphic.chartRelId!!, frameRect, themeColors)
                                         if (chartElem != null) {
-                                            elements += chartElem
+                                            elements += chartElem.copy(transforms = transforms)
                                         }
                                     }
                                     !graphic.diagramDrawingRelId.isNullOrBlank() || !graphic.diagramDataRelId.isNullOrBlank() -> {
@@ -1286,17 +1275,48 @@ class PoiSlideBitmapRenderer @Inject constructor(
     ): RenderElement.Chart? {
         val rel = runCatching { slidePart.getRelationship(chartRelId) }.getOrNull() ?: return null
         val chartPart = runCatching { slidePart.getRelatedPart(rel) }.getOrNull() ?: return null
-        val xmlBytes = runCatching { readPartBytes(chartPart, MAX_SLIDE_XML_BYTES) }.getOrNull() ?: return null
+        val xmlBytes = readPartBytes(chartPart, MAX_SLIDE_XML_BYTES)
 
         val parser = Xml.newPullParser()
         parser.setInput(ByteArrayInputStream(xmlBytes), null)
 
         var chartTitle = ""
         var chartType = ChartKind.BAR
+        var horizontal = false
+        var stacked = false
+        var hole = .5f
+        var firstAngle = 0f
+        var showLegend = false
+        var varyColors: Boolean? = null
+        val palette = listOf(0xff4472c4.toInt(), 0xffed7d31.toInt(), 0xffa5a5a5.toInt(),
+            0xffffc000.toInt(), 0xff5b9bd5.toInt(), 0xff70ad47.toInt()).mapIndexed { index, fallback ->
+            themeColors["accent${index + 1}"] ?: fallback
+        }
+        var axisPosition: String? = null
+        var axisMin: Double? = null
+        var axisMax: Double? = null
+        var insideValueAxis = false
+        var xAxis = ChartAxisBounds()
+        var yAxis = ChartAxisBounds()
         val seriesList = mutableListOf<ChartSeriesData>()
+        val currentX = mutableMapOf<Int, Float>()
+        var insideX = false
+        var seriesDepth = -1
+        var seriesIndex: Long? = null
+        var seriesPropertiesDepth = -1
+        var lineDepth = -1
+        var pointDepth = -1
+        var styledPointIndex: Int? = null
+        var pointColor: Int? = null
+        val pointColors = mutableMapOf<Int, Int>()
+        var seriesColor: Int? = null
+        var strokeColor: Int? = null
         var currentSeriesName = ""
-        val currentCategories = mutableListOf<String>()
-        val currentValues = mutableListOf<Float>()
+        val currentCategories = mutableMapOf<Int, String>()
+        val currentValues = mutableMapOf<Int, Float>()
+        var categoryCount = 0
+        var valueCount = 0
+        var pointIndex: Int? = null
 
         var insideTitle = false
         var insideSer = false
@@ -1311,19 +1331,77 @@ class PoiSlideBitmapRenderer @Inject constructor(
             when (event) {
                 XmlPullParser.START_TAG -> {
                     when (name) {
-                        "title" -> if (!insideSer) insideTitle = true
-                        "pieChart", "pie3DChart", "doughnutChart" -> chartType = ChartKind.PIE
-                        "lineChart", "line3DChart", "areaChart" -> chartType = ChartKind.LINE
+                        "title" -> if (!insideSer && parser.depth == 3) insideTitle = true
+                        "legend" -> showLegend = true
+                        "varyColors" -> if (!insideSer) varyColors = parser.attr("val") !in listOf("0", "false", "off")
+                        "valAx" -> { insideValueAxis = true; axisPosition = null; axisMin = null; axisMax = null }
+                        "axPos" -> if (insideValueAxis) axisPosition = parser.attr("val")
+                        "min" -> if (insideValueAxis) axisMin = parser.attr("val")?.toDoubleOrNull()?.takeIf { it.isFinite() }
+                        "max" -> if (insideValueAxis) axisMax = parser.attr("val")?.toDoubleOrNull()?.takeIf { it.isFinite() }
+                        "pieChart", "pie3DChart" -> chartType = ChartKind.PIE
+                        "doughnutChart" -> chartType = ChartKind.DOUGHNUT
+                        "barDir" -> horizontal = parser.attr("val") == "bar"
+                        "grouping" -> stacked = parser.attr("val") == "stacked"
+                        "holeSize" -> hole = (parser.attr("val")?.toIntOrNull() ?: 50).coerceIn(10, 90) / 100f
+                        "firstSliceAng" -> firstAngle = (parser.attr("val")?.toIntOrNull() ?: 0).mod(360).toFloat()
+                        "lineChart", "line3DChart" -> chartType = ChartKind.LINE
+                        "areaChart" -> chartType = ChartKind.AREA
+                        "scatterChart" -> chartType = ChartKind.SCATTER
                         "barChart", "bar3DChart" -> chartType = ChartKind.BAR
                         "ser" -> {
                             insideSer = true
+                            seriesDepth = parser.depth
+                            seriesIndex = null
+                            seriesColor = null
+                            strokeColor = null
+                            pointColors.clear()
+                            currentX.clear()
                             currentSeriesName = ""
                             currentCategories.clear()
                             currentValues.clear()
+                            categoryCount = 0
+                            valueCount = 0
                         }
                         "tx" -> if (insideSer) insideSerTx = true
                         "cat" -> if (insideSer) insideCat = true
+                        "xVal" -> if (insideSer) insideX = true
+                        "dPt" -> if (insideSer && parser.depth == seriesDepth + 1) {
+                            pointDepth = parser.depth
+                            styledPointIndex = null
+                            pointColor = null
+                        }
+                        "idx" -> when {
+                            pointDepth >= 0 && parser.depth == pointDepth + 1 -> {
+                                styledPointIndex = parser.attr("val")?.toIntOrNull()?.takeIf { it in 0..511 }
+                            }
+                            insideSer && parser.depth == seriesDepth + 1 -> {
+                                seriesIndex = parser.attr("val")?.toLongOrNull()?.takeIf { it in 0..0xffffffffL }
+                            }
+                        }
+                        "spPr" -> if (insideSer && parser.depth == (if (pointDepth < 0) seriesDepth else pointDepth) + 1) {
+                            seriesPropertiesDepth = parser.depth
+                        }
+                        "ln" -> if (seriesPropertiesDepth >= 0 && parser.depth == seriesPropertiesDepth + 1 && pointDepth < 0) {
+                            lineDepth = parser.depth
+                        }
+                        "solidFill", "noFill" -> if (seriesPropertiesDepth >= 0 && (parser.depth == seriesPropertiesDepth + 1 ||
+                            lineDepth >= 0 && parser.depth == lineDepth + 1)
+                        ) {
+                            val isStroke = lineDepth >= 0 && parser.depth == lineDepth + 1
+                            val color = if (name == "noFill") Color.TRANSPARENT else readChartColor(parser, themeColors)
+                            if (color != null) when {
+                                isStroke -> strokeColor = color
+                                pointDepth >= 0 -> pointColor = color
+                                else -> seriesColor = color
+                            }
+                        }
                         "val", "yVal" -> if (insideSer) insideVal = true
+                        "pt" -> if (insideCat || insideVal || insideX) pointIndex = parser.attr("idx")?.toIntOrNull()
+                        "ptCount" -> {
+                            val count = parser.attr("val")?.toIntOrNull()?.coerceIn(0, 512) ?: 0
+                            if (insideCat) categoryCount = count
+                            if (insideVal) valueCount = count
+                        }
                         "v", "t" -> captureV = true
                     }
                 }
@@ -1331,10 +1409,15 @@ class PoiSlideBitmapRenderer @Inject constructor(
                     val txt = parser.text.orEmpty().trim()
                     if (txt.isNotEmpty()) {
                         when {
-                            insideTitle -> chartTitle = if (chartTitle.isEmpty()) txt else "$chartTitle $txt"
-                            insideSerTx -> currentSeriesName = txt
-                            insideCat -> currentCategories.add(txt)
-                            insideVal -> txt.toFloatOrNull()?.let { currentValues.add(it) }
+                            insideTitle -> chartTitle = if (chartTitle.isEmpty()) txt else "$chartTitle $txt".take(160)
+                            insideSerTx -> currentSeriesName = txt.take(80)
+                            insideCat -> pointIndex?.takeIf { it in 0..511 }?.let { currentCategories[it] = txt.take(80) }
+                            insideX -> pointIndex?.takeIf { it in 0..511 }?.let { index ->
+                                txt.toFloatOrNull()?.takeIf { it.isFinite() }?.let { currentX[index] = it }
+                            }
+                            insideVal -> pointIndex?.takeIf { it in 0..511 }?.let { index ->
+                                txt.toFloatOrNull()?.takeIf { it.isFinite() }?.let { currentValues[index] = it }
+                            }
                         }
                     }
                 }
@@ -1343,23 +1426,36 @@ class PoiSlideBitmapRenderer @Inject constructor(
                         "title" -> insideTitle = false
                         "tx" -> insideSerTx = false
                         "cat" -> insideCat = false
+                        "xVal" -> insideX = false
+                        "valAx" -> {
+                            val bounds = ChartAxisBounds(axisMin, axisMax)
+                            if (axisPosition == "b" || axisPosition == "t") xAxis = bounds else yAxis = bounds
+                            insideValueAxis = false
+                        }
+                        "ln" -> if (parser.depth == lineDepth) lineDepth = -1
+                        "spPr" -> if (parser.depth == seriesPropertiesDepth) seriesPropertiesDepth = -1
+                        "dPt" -> if (parser.depth == pointDepth) {
+                            val index = styledPointIndex
+                            val color = pointColor
+                            if (index != null && color != null) pointColors[index] = color
+                            pointDepth = -1
+                        }
                         "val", "yVal" -> insideVal = false
+                        "pt" -> pointIndex = null
                         "v", "t" -> captureV = false
                         "ser" -> {
-                            if (currentValues.isNotEmpty()) {
-                                val palette = listOf(
-                                    themeColors["accent1"] ?: Color.rgb(68, 114, 196),
-                                    themeColors["accent2"] ?: Color.rgb(237, 125, 49),
-                                    themeColors["accent3"] ?: Color.rgb(165, 165, 165),
-                                    themeColors["accent4"] ?: Color.rgb(255, 192, 0),
-                                    themeColors["accent5"] ?: Color.rgb(91, 155, 213),
-                                    themeColors["accent6"] ?: Color.rgb(112, 173, 71)
-                                )
+                            if (currentValues.isNotEmpty() && seriesList.size < 32) {
+                                val count = maxOf(categoryCount, valueCount,
+                                    (currentCategories.keys.maxOrNull() ?: -1) + 1, currentValues.keys.max() + 1)
                                 seriesList += ChartSeriesData(
                                     name = currentSeriesName.ifBlank { "Series ${seriesList.size + 1}" },
-                                    categories = currentCategories.toList(),
-                                    values = currentValues.toList(),
-                                    color = palette[seriesList.size % palette.size]
+                                    categories = List(count) { currentCategories[it].orEmpty() },
+                                    values = List(count) { currentValues[it] ?: Float.NaN },
+                                    // Series identity selects the theme accent; iteration still controls stack order.
+                                    color = seriesColor ?: palette[((seriesIndex ?: seriesList.size.toLong()) % palette.size).toInt()],
+                                    strokeColor = strokeColor,
+                                    pointColors = pointColors.toMap(),
+                                    xValues = if (currentX.isEmpty()) emptyList() else List(count) { currentX[it] ?: Float.NaN }
                                 )
                             }
                             insideSer = false
@@ -1375,8 +1471,47 @@ class PoiSlideBitmapRenderer @Inject constructor(
             rect = rect,
             title = chartTitle,
             kind = chartType,
-            series = seriesList
+            series = seriesList,
+            horizontal = horizontal,
+            stacked = stacked,
+            hole = hole,
+            firstAngle = firstAngle,
+            showLegend = showLegend,
+            palette = palette,
+            varyColors = varyColors ?: (chartType == ChartKind.PIE || chartType == ChartKind.DOUGHNUT),
+            xAxis = xAxis,
+            yAxis = yAxis
         )
+    }
+
+    private fun readChartColor(parser: XmlPullParser, theme: Map<String, Int>): Int? {
+        val depth = parser.depth
+        var color: PendingColorBuilder? = null
+        while (parser.next() != XmlPullParser.END_DOCUMENT) {
+            if (parser.eventType == XmlPullParser.END_TAG && parser.depth == depth) return color?.build()
+            if (parser.eventType != XmlPullParser.START_TAG) continue
+            val name = localName(parser.name)
+            val value = parser.attr("val")
+            if (parser.depth == depth + 1) {
+                val base = when (name) {
+                    "srgbClr", "prstClr" -> value.toAndroidColorOrNull() ?: value.toThemeColorOrNull()
+                    "schemeClr" -> theme[value] ?: value.toThemeColorOrNull()
+                    "sysClr" -> parser.attr("lastClr").toAndroidColorOrNull()
+                    else -> null
+                }
+                color = base?.let(::PendingColorBuilder)
+            } else if (parser.depth == depth + 2) {
+                val amount = value?.toIntOrNull()?.div(100_000f) ?: continue
+                when (name) {
+                    "lumMod" -> color?.lumMod = amount
+                    "lumOff" -> color?.lumOff = amount
+                    "shade" -> color?.shade = amount
+                    "tint" -> color?.tint = amount
+                    "alpha" -> color?.alpha = amount
+                }
+            }
+        }
+        return null
     }
 
     private fun parseDiagramElements(
@@ -1390,7 +1525,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
         if (!drawingRelId.isNullOrBlank()) {
             val rel = runCatching { slidePart.getRelationship(drawingRelId) }.getOrNull()
             val drawingPart = rel?.let { runCatching { slidePart.getRelatedPart(it) }.getOrNull() }
-            val bytes = drawingPart?.let { runCatching { readPartBytes(it, MAX_SLIDE_XML_BYTES) }.getOrNull() }
+            val bytes = drawingPart?.let { readPartBytes(it, MAX_SLIDE_XML_BYTES) }
             if (bytes != null && drawingPart != null) {
                 val parsed = parsePptxSlideXml(
                     xmlBytes = bytes,
@@ -1412,7 +1547,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
         if (!dataRelId.isNullOrBlank()) {
             val rel = runCatching { slidePart.getRelationship(dataRelId) }.getOrNull()
             val dataPart = rel?.let { runCatching { slidePart.getRelatedPart(it) }.getOrNull() }
-            val bytes = dataPart?.let { runCatching { readPartBytes(it, MAX_SLIDE_XML_BYTES) }.getOrNull() }
+            val bytes = dataPart?.let { readPartBytes(it, MAX_SLIDE_XML_BYTES) }
             if (bytes != null) {
                 val nodes = mutableListOf<String>()
                 runCatching {
@@ -1505,6 +1640,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
             idx = placeholderIdx,
             rect = if (hasExplicitSize) EmuRect(x, y, width, height) else null,
             fontSize = defaultFontSize,
+            fontFamily = defaultFontFamily,
             textColor = defaultTextColor,
             textAlign = textAlign,
             verticalAnchor = verticalAnchor
@@ -1533,7 +1669,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
         groupStack: List<MutableGroupTransform>,
         slideSize: SlideSize,
         inherited: PlaceholderSpec?,
-        bodyIndex: Int
+        bodyIndex: Int,
+        fontTheme: PptxFontTheme
     ): RenderElement? {
         val rawRect = when {
             hasExplicitSize -> EmuRect(
@@ -1553,6 +1690,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
         }
 
         val rect = transformEmuRect(rawRect, groupStack)
+        val transforms = groupStack.drawingTransforms() + listOfNotNull(DrawingTransform.create(rect, rotationDeg, flipH, flipV, groupStack.scaleRatio()))
 
         val presetLower = shapePreset?.lowercase(Locale.ROOT).orEmpty()
         val isLineShape = kind == MutableRenderKind.CONNECTOR ||
@@ -1570,19 +1708,22 @@ class PoiSlideBitmapRenderer @Inject constructor(
                 hasStartArrow = hasStartArrow,
                 hasEndArrow = hasEndArrow,
                 isDashed = isDashedStroke,
-                flipH = flipH,
-                flipV = flipV
+                transforms = transforms
             )
         }
 
         if (kind == MutableRenderKind.PICTURE) {
-            val payload = imageRelationshipId?.let(imagesByRelationship::get) ?: return null
+            val raster = imageRelationshipId?.let(imagesByRelationship::get)
+            val svg = svgRelationshipId?.let(imagesByRelationship::get)?.takeIf { it.contentType == "image/svg+xml" }
+            val payload = svg ?: raster ?: return null
             return RenderElement.Image(
                 rect = rect,
                 image = payload,
                 crop = cropRect,
+                fallbackImage = if (svg != null) raster else null,
                 strokeColor = if (hasNoStroke) null else strokeColor,
-                strokeWidthEmu = strokeWidthEmu
+                strokeWidthEmu = strokeWidthEmu,
+                transforms = transforms
             )
         }
 
@@ -1615,6 +1756,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
             ?: inherited?.verticalAnchor
             ?: defaultVerticalAnchor(resolvedPlaceholderType, shapePreset)
 
+        val resolvedFamily = defaultFontFamily ?: inherited?.fontFamily
+            ?: fontTheme.defaultFamily(isTitlePlaceholder(resolvedPlaceholderType))
         return RenderElement.ShapeWithText(
             rect = rect,
             fillColor = effectiveFill,
@@ -1628,13 +1771,18 @@ class PoiSlideBitmapRenderer @Inject constructor(
             strokeWidthEmu = strokeWidthEmu,
             isDashedStroke = isDashedStroke,
             text = cleanText,
-            paragraphs = paragraphs.toList(),
+            paragraphs = paragraphs.map { paragraph ->
+                paragraph.copy(runs = paragraph.runs.map { run ->
+                    if (run.fontFamily == null) run.copy(fontFamily = resolvedFamily) else run
+                })
+            },
             fontSize = resolvedFontSize,
-            fontFamily = defaultFontFamily,
+            fontFamily = resolvedFamily,
             isBold = defaultBold || isTitlePlaceholder(resolvedPlaceholderType),
             textColor = resolvedTextColor,
             align = resolvedAlign,
-            verticalAnchor = resolvedVerticalAnchor
+            verticalAnchor = resolvedVerticalAnchor,
+            transforms = transforms
         )
     }
 
@@ -1669,7 +1817,27 @@ class PoiSlideBitmapRenderer @Inject constructor(
                 )
                 if (rect.width() < 0.5f && rect.height() < 0.5f) return@forEach
 
-                when (element) {
+                val saved = if (element.transforms.isNotEmpty()) canvas.save() else null
+                try {
+                    for (transform in element.transforms) {
+                        val pivot = scaleEmuRect(transform.rect, extraction.slideWidthEmu, extraction.slideHeightEmu, outWidth, outHeight)
+                        val x = pivot.centerX()
+                        val y = pivot.centerY()
+                        if (transform.rotation != 0f) {
+                            // Conjugate the local rotation into the flattened pixel space.
+                            val ratio = (transform.scaleRatio * outWidth * extraction.slideHeightEmu /
+                                (outHeight.toDouble() * extraction.slideWidthEmu)).toFloat()
+                            if (ratio.isFinite() && ratio > 0f) {
+                                canvas.scale(ratio, 1f, x, y)
+                                canvas.rotate(transform.rotation, x, y)
+                                canvas.scale(1f / ratio, 1f, x, y)
+                            }
+                        }
+                        if (transform.flipH || transform.flipV) canvas.scale(
+                            if (transform.flipH) -1f else 1f, if (transform.flipV) -1f else 1f, x, y
+                        )
+                    }
+                    when (element) {
                     is RenderElement.Connector -> runCatching {
                         drawConnector(canvas, rect, element, outWidth)
                     }
@@ -1685,6 +1853,9 @@ class PoiSlideBitmapRenderer @Inject constructor(
                     is RenderElement.Chart -> runCatching {
                         drawChart(canvas, rect, element, outWidth)
                     }
+                    }
+                } finally {
+                    if (saved != null) canvas.restoreToCount(saved)
                 }
             }
 
@@ -2099,46 +2270,62 @@ class PoiSlideBitmapRenderer @Inject constructor(
             }
         }
 
-        var y = rect.top
-        rows.forEachIndexed { rowIndex, row ->
-            val rowHeight = rowHeightsPx[rowIndex]
-            var x = rect.left
-            for (columnIndex in 0 until columnCount) {
-                val columnWidth = colWidthsPx[columnIndex]
-                val cell = row.cells.getOrNull(columnIndex)
-                if (cell?.isMergedContinuation == true) {
-                    x += columnWidth
-                    continue
+        val xEdges = FloatArray(columnCount + 1).apply {
+            this[0] = rect.left
+            for (i in colWidthsPx.indices) this[i + 1] = this[i] + colWidthsPx[i]
+        }
+        val yEdges = FloatArray(rows.size + 1).apply {
+            this[0] = rect.top
+            for (i in rowHeightsPx.indices) this[i + 1] = this[i] + rowHeightsPx[i]
+        }
+
+        // Two rolling rows track the owning cell of each slot without a dense copy of the grid.
+        fun forEachGridRow(visit: (Int, Array<TableCellPlacement?>, Array<TableCellPlacement?>) -> Unit) {
+            var above = arrayOfNulls<TableCellPlacement>(columnCount)
+            var current = arrayOfNulls<TableCellPlacement>(columnCount)
+            for ((rowIndex, row) in rows.withIndex()) {
+                var column = 0
+                while (column < columnCount) {
+                    val carried = above[column]?.takeIf { it.endRow > rowIndex }
+                    val cell = row.cells.getOrNull(column)
+                    val placement = carried ?: if (cell?.isMergedContinuation == true) null else TableCellPlacement(
+                        cell, rowIndex, column,
+                        rowIndex + (cell?.rowSpan ?: 1).coerceIn(1, rows.size - rowIndex),
+                        column + (cell?.gridSpan ?: 1).coerceIn(1, columnCount - column)
+                    )
+                    val end = placement?.endCol ?: (column + 1)
+                    while (column < end) current[column++] = placement
                 }
+                visit(rowIndex, above, current)
+                val swap = above
+                above = current
+                current = swap
+            }
+        }
 
-                val spanCols = (cell?.gridSpan ?: 1).coerceAtMost(columnCount - columnIndex)
-                val spanRows = (cell?.rowSpan ?: 1).coerceAtMost(rows.size - rowIndex)
-                var mergedWidth = 0f
-                for (c in 0 until spanCols) mergedWidth += colWidthsPx[columnIndex + c]
-                var mergedHeight = 0f
-                for (r in 0 until spanRows) mergedHeight += rowHeightsPx[rowIndex + r]
-
-                val cellRect = RectF(x, y, x + mergedWidth, y + mergedHeight)
-                val resolvedFill = when {
-                    cell?.fillColor != null -> cell.fillColor
-                    rowIndex == 0 -> Color.rgb(226, 232, 240)
-                    rowIndex % 2 == 1 -> Color.rgb(248, 250, 252)
+        val style = element.style
+        val headerFill = style.accent?.let { PendingColorBuilder(it).apply { tint = .20f }.build() }
+            ?: Color.rgb(226, 232, 240)
+        val bandFill = style.accent?.let { PendingColorBuilder(it).apply { tint = .06f }.build() }
+            ?: Color.rgb(248, 250, 252)
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        forEachGridRow { row, _, slots ->
+            for (column in slots.indices) {
+                val placement = slots[column] ?: continue
+                if (placement.row != row || placement.col != column) continue
+                val cell = placement.cell
+                val isHeader = style.isHeader(row, column, rows.lastIndex, slots.lastIndex)
+                val resolvedFill = cell?.fillColor ?: when {
+                    isHeader -> headerFill
+                    style.isBanded(row, column) -> bandFill
+                    style.legacy -> Color.TRANSPARENT
                     else -> Color.WHITE
                 }
-                if (resolvedFill != null && resolvedFill != Color.TRANSPARENT) {
-                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = resolvedFill
-                        style = Paint.Style.FILL
-                        canvas.drawRect(cellRect, this)
-                    }
+                val cellRect = RectF(xEdges[column], yEdges[row], xEdges[placement.endCol], yEdges[placement.endRow])
+                if (Color.alpha(resolvedFill) != 0) {
+                    fillPaint.color = resolvedFill
+                    canvas.drawRect(cellRect, fillPaint)
                 }
-
-                val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = cell?.borderColor ?: Color.rgb(203, 213, 225)
-                    style = Paint.Style.STROKE
-                    strokeWidth = 1.5f
-                }
-                canvas.drawRect(cellRect, borderPaint)
 
                 cell?.let { tableCell ->
                     val defaultCellColor = tableCell.textColor
@@ -2157,7 +2344,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
                                             TextRunData(
                                                 text = clean,
                                                 fontSize = tableCell.fontSize ?: 13f,
-                                                isBold = rowIndex == 0,
+                                                isBold = isHeader,
                                                 color = defaultCellColor
                                             )
                                         ),
@@ -2172,9 +2359,66 @@ class PoiSlideBitmapRenderer @Inject constructor(
                         targetWidth = targetWidth
                     )
                 }
-                x += columnWidth
             }
-            y += rowHeight
+        }
+
+        fun borderAt(owner: TableCellPlacement?, row: Int, col: Int, side: TableBorderSide): TableCellBorder? {
+            if (owner == null) return null
+            if (style.legacy) return rows[row].cells.getOrNull(col)?.borders?.get(side)
+            return owner.cell?.borders?.get(side) ?: rows[row].cells.getOrNull(col)
+                ?.takeIf { it.isMergedContinuation }?.borders?.get(side)
+        }
+
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.style = Paint.Style.STROKE }
+        val emuToPx = rect.width() / element.rect.width.coerceAtLeast(1L)
+        fun widthOf(border: TableCellBorder?) = border?.widthEmu?.let { (it * emuToPx).coerceIn(1f, 64f) } ?: 1.5f
+
+        fun drawEdge(x1: Float, y1: Float, x2: Float, y2: Float, first: TableCellBorder?, second: TableCellBorder?) {
+            // A visible authored edge beats a hidden one; both beat the fallback grid.
+            val border = when {
+                first?.isVisible == true && second?.isVisible == true -> if (widthOf(first) >= widthOf(second)) first else second
+                second?.isVisible == true -> second
+                else -> first ?: second
+            }
+            if (border?.isVisible == false || (border == null && style.legacy)) return
+            val width = widthOf(border)
+            borderPaint.color = border?.color ?: Color.rgb(203, 213, 225)
+            borderPaint.strokeWidth = width
+            val dash = when (border?.dash) {
+                "dot", "sysdot" -> floatArrayOf(width, 2f * width)
+                "dash", "sysdash" -> floatArrayOf(3f * width, 2f * width)
+                "lgdash" -> floatArrayOf(6f * width, 2f * width)
+                "dashdot", "sysdashdot", "lgdashdot" -> floatArrayOf(4f * width, 2f * width, width, 2f * width)
+                "sysdashdotdot", "lgdashdotdot" -> floatArrayOf(4f * width, 2f * width, width, 2f * width, width, 2f * width)
+                else -> null
+            }
+            val offset = if (x1 == x2) y1 - rect.top else x1 - rect.left
+            borderPaint.pathEffect = dash?.let { DashPathEffect(it, offset % it.sum()) }
+            canvas.drawLine(x1, y1, x2, y2, borderPaint)
+        }
+
+        // Draw shared edges once, after all fills, and never draw a seam within a merge.
+        forEachGridRow { row, above, slots ->
+            for (column in 0..columnCount) {
+                val left = slots.getOrNull(column - 1)
+                val right = slots.getOrNull(column)
+                if (left !== right) drawEdge(
+                    xEdges[column], yEdges[row], xEdges[column], yEdges[row + 1],
+                    borderAt(left, row, column - 1, TableBorderSide.RIGHT),
+                    borderAt(right, row, column, TableBorderSide.LEFT)
+                )
+                if (column == columnCount) continue
+                val top = above[column]
+                if (top !== right) drawEdge(
+                    xEdges[column], yEdges[row], xEdges[column + 1], yEdges[row],
+                    borderAt(top, row - 1, column, TableBorderSide.BOTTOM),
+                    borderAt(right, row, column, TableBorderSide.TOP)
+                )
+                if (row == rows.lastIndex && right != null) drawEdge(
+                    xEdges[column], yEdges[row + 1], xEdges[column + 1], yEdges[row + 1],
+                    borderAt(right, row, column, TableBorderSide.BOTTOM), null
+                )
+            }
         }
     }
 
@@ -2205,17 +2449,19 @@ class PoiSlideBitmapRenderer @Inject constructor(
         }
 
         val plotRect = RectF(
-            rect.left + 44f * scale,
+            rect.left + (if (chart.horizontal) 76f else 44f) * scale,
             topOffset + 8f * scale,
             rect.right - 20f * scale,
-            rect.bottom - 38f * scale
+            rect.bottom - (if (chart.showLegend) 60f else 38f) * scale
         )
         if (plotRect.width() <= 20f || plotRect.height() <= 20f || chart.series.isEmpty()) return
 
+        if (chart.showLegend) drawChartLegend(canvas, rect, chart, scale)
         when (chart.kind) {
-            ChartKind.PIE -> {
+            ChartKind.PIE, ChartKind.DOUGHNUT -> {
                 val firstSeries = chart.series.first()
-                val total = firstSeries.values.sum().takeIf { it > 0f } ?: return
+                if (firstSeries.values.any { it < 0f }) return
+                val total = firstSeries.values.sumOf { if (it.isFinite()) it.toDouble() else 0.0 }.takeIf { it > 0.0 } ?: return
                 val radius = min(plotRect.width(), plotRect.height()) * 0.42f
                 val oval = RectF(
                     plotRect.centerX() - radius,
@@ -2223,92 +2469,228 @@ class PoiSlideBitmapRenderer @Inject constructor(
                     plotRect.centerX() + radius,
                     plotRect.centerY() + radius
                 )
-                val sliceColors = listOf(
-                    Color.rgb(68, 114, 196),
-                    Color.rgb(237, 125, 49),
-                    Color.rgb(112, 173, 71),
-                    Color.rgb(255, 192, 0),
-                    Color.rgb(91, 155, 213),
-                    Color.rgb(165, 165, 165)
-                )
-                var startAngle = -90f
+                val pie = chart.kind == ChartKind.PIE
+                val thickness = radius * (1 - chart.hole)
+                if (!pie) oval.inset(thickness / 2, thickness / 2)
+                var startAngle = chart.firstAngle - 90f
                 firstSeries.values.forEachIndexed { idx, value ->
-                    val sweep = (value / total) * 360f
+                    if (!value.isFinite() || value == 0f) return@forEachIndexed
+                    val sweep = (value / total * 360).toFloat()
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = sliceColors[idx % sliceColors.size]
-                        style = Paint.Style.FILL
+                        color = chart.pointColor(firstSeries, idx)
+                        style = if (pie) Paint.Style.FILL else Paint.Style.STROKE
+                        strokeWidth = thickness
                     }
-                    canvas.drawArc(oval, startAngle, sweep, true, paint)
+                    canvas.drawArc(oval, startAngle, sweep, pie, paint)
                     startAngle += sweep
                 }
             }
-            ChartKind.LINE, ChartKind.BAR -> {
-                val maxVal = chart.series.flatMap { it.values }.maxOrNull()?.coerceAtLeast(1f) ?: 1f
-                val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.rgb(226, 232, 240)
-                    strokeWidth = 1f * scale
+            ChartKind.SCATTER -> drawScatterChart(canvas, plotRect, chart, scale)
+            ChartKind.LINE, ChartKind.AREA, ChartKind.BAR -> {
+                val count = chart.series.maxOf { it.values.size }.coerceAtLeast(1)
+                val positive = DoubleArray(count)
+                val negative = DoubleArray(count)
+                var low = 0.0
+                var high = 0.0
+                val stacked = chart.stacked && chart.kind == ChartKind.BAR
+                val horizontal = chart.horizontal && chart.kind == ChartKind.BAR
+                chart.series.forEach { series -> series.values.forEachIndexed { i, value ->
+                    if (!value.isFinite()) return@forEachIndexed
+                    val sums = if (value >= 0f) positive else negative
+                    val end = if (stacked) sums[i] + value else value.toDouble()
+                    sums[i] = end
+                    low = minOf(low, end)
+                    high = maxOf(high, end)
+                } }
+                val resolved = (if (horizontal) chart.xAxis else chart.yAxis).resolve(low, high)
+                low = resolved.first
+                high = resolved.second
+                positive.fill(0.0)
+                negative.fill(0.0)
+                fun axis(value: Double): Float {
+                    val t = ((value - low) / (high - low)).toFloat()
+                    return if (horizontal) plotRect.left + t * plotRect.width() else plotRect.bottom - t * plotRect.height()
                 }
-                for (step in 0..4) {
-                    val gy = plotRect.bottom - (plotRect.height() * (step / 4f))
-                    canvas.drawLine(plotRect.left, gy, plotRect.right, gy, gridPaint)
-                }
-
-                val categories = chart.series.first().categories
-                val groupCount = chart.series.maxOf { it.values.size }.coerceAtLeast(1)
-                val groupWidth = plotRect.width() / groupCount
-
-                if (chart.kind == ChartKind.BAR) {
-                    val barWidth = (groupWidth * 0.7f) / chart.series.size.coerceAtLeast(1)
-                    chart.series.forEachIndexed { sIdx, series ->
-                        val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = series.color
-                            style = Paint.Style.FILL
-                        }
-                        series.values.forEachIndexed { vIdx, value ->
-                            val bh = (value.coerceAtLeast(0f) / maxVal) * plotRect.height()
-                            val bx = plotRect.left + vIdx * groupWidth + (groupWidth * 0.15f) + sIdx * barWidth
-                            canvas.drawRoundRect(
-                                RectF(bx, plotRect.bottom - bh, bx + barWidth * 0.9f, plotRect.bottom),
-                                4f * scale,
-                                4f * scale,
-                                barPaint
-                            )
-                        }
-                    }
-                } else {
-                    chart.series.forEach { series ->
-                        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = series.color
-                            style = Paint.Style.STROKE
-                            strokeWidth = 3f * scale
-                        }
-                        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = series.color
-                            style = Paint.Style.FILL
-                        }
-                        val path = Path()
-                        series.values.forEachIndexed { vIdx, value ->
-                            val px = plotRect.left + (vIdx + 0.5f) * groupWidth
-                            val py = plotRect.bottom - (value.coerceAtLeast(0f) / maxVal) * plotRect.height()
-                            if (vIdx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                            canvas.drawCircle(px, py, 4.5f * scale, dotPaint)
-                        }
-                        canvas.drawPath(path, linePaint)
+                val rule = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = scale }
+                val tickPaint = chartLabelPaint(scale).apply { textAlign = if (horizontal) Paint.Align.CENTER else Paint.Align.RIGHT }
+                fun drawRule(value: Double, color: Int, label: Boolean = false) {
+                    rule.color = color
+                    val offset = axis(value)
+                    if (horizontal) canvas.drawLine(offset, plotRect.top, offset, plotRect.bottom, rule)
+                    else canvas.drawLine(plotRect.left, offset, plotRect.right, offset, rule)
+                    if (label) {
+                        if (horizontal) canvas.drawText(chartNumber(value), offset, plotRect.bottom + 16f * scale, tickPaint)
+                        else canvas.drawText(chartNumber(value), plotRect.left - 4f * scale, offset + 4f * scale, tickPaint)
                     }
                 }
-
-                val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                for (step in 0..4) drawRule(low + (high - low) * step / 4, Color.rgb(226, 232, 240), label = true)
+                if (0.0 in low..high) drawRule(0.0, Color.rgb(148, 163, 184))
+                val band = (if (horizontal) plotRect.height() else plotRect.width()) / count
+                val barSize = band * .7f / if (stacked) 1 else chart.series.size
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+                val clipped = canvas.save()
+                canvas.clipRect(plotRect)
+                chart.series.forEachIndexed { seriesIndex, series ->
+                    paint.color = series.color
+                    paint.style = Paint.Style.FILL
+                    val path = Path()
+                    val area = if (chart.kind == ChartKind.AREA) Path() else null
+                    val floor = axis(0.0.coerceIn(low, high))
+                    var lastX = 0f
+                    var joinsPrevious = false
+                    series.values.forEachIndexed point@{ i, value ->
+                        if (!value.isFinite()) {
+                            if (joinsPrevious && area != null) { area.lineTo(lastX, floor); area.close() }
+                            joinsPrevious = false
+                            return@point
+                        }
+                        if (chart.kind == ChartKind.BAR) {
+                            paint.color = chart.pointColor(series, i)
+                            val sums = if (value >= 0f) positive else negative
+                            val start = if (stacked) sums[i] else 0.0
+                            val end = start + value
+                            sums[i] = end
+                            val first = axis(start)
+                            val last = axis(end)
+                            val group = (i + .15f) * band + if (stacked) 0f else seriesIndex * barSize
+                            val thickness = if (stacked) barSize else barSize * .9f
+                            if (horizontal) {
+                                val bottom = plotRect.bottom - group
+                                canvas.drawRect(minOf(first, last), bottom - thickness, maxOf(first, last), bottom, paint)
+                            } else {
+                                val left = plotRect.left + group
+                                canvas.drawRect(left, minOf(first, last), left + thickness, maxOf(first, last), paint)
+                            }
+                        } else {
+                            val x = plotRect.left + (i + .5f) * band
+                            val y = axis(value.toDouble())
+                            if (joinsPrevious) path.lineTo(x, y) else path.moveTo(x, y)
+                            if (area != null) {
+                                if (!joinsPrevious) area.moveTo(x, floor)
+                                area.lineTo(x, y)
+                                lastX = x
+                            } else {
+                                paint.color = series.pointColors[i] ?: series.strokeColor?.takeIf { Color.alpha(it) > 0 } ?: series.color
+                                canvas.drawCircle(x, y, 3f * scale, paint)
+                            }
+                            joinsPrevious = true
+                        }
+                    }
+                    if (area != null) {
+                        if (joinsPrevious) { area.lineTo(lastX, floor); area.close() }
+                        paint.alpha = Color.alpha(series.color) * 2 / 3
+                        canvas.drawPath(area, paint)
+                    }
+                    if (chart.kind != ChartKind.BAR) {
+                        paint.color = series.strokeColor ?: series.color
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = 2f * scale
+                        canvas.drawPath(path, paint)
+                    }
+                }
+                canvas.restoreToCount(clipped)
+                val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.rgb(100, 116, 139)
                     textSize = 11f * scale
-                    textAlign = Paint.Align.CENTER
+                    textAlign = if (horizontal) Paint.Align.RIGHT else Paint.Align.CENTER
                 }
-                for (i in 0 until groupCount) {
-                    val cat = categories.getOrNull(i) ?: "${i + 1}"
-                    val lx = plotRect.left + (i + 0.5f) * groupWidth
-                    canvas.drawText(cat.take(12), lx, plotRect.bottom + 18f * scale, labelPaint)
+                val categories = chart.series.first().categories
+                for (i in 0 until count step (count / 8).coerceAtLeast(1)) {
+                    val text = (categories.getOrNull(i)?.ifBlank { null } ?: "${i + 1}").take(16)
+                    if (horizontal) canvas.drawText(text, plotRect.left - 4f * scale,
+                        plotRect.bottom - (i + .5f) * band + 4f * scale, label)
+                    else canvas.drawText(text, plotRect.left + (i + .5f) * band, plotRect.bottom + 18f * scale, label)
                 }
             }
         }
+    }
+
+    private fun chartLabelPaint(scale: Float) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        color = Color.rgb(71, 85, 105)
+        textSize = 11f * scale
+    }
+
+    private fun chartNumber(value: Double): String = when {
+        value == 0.0 -> "0"
+        kotlin.math.abs(value) < .01 || kotlin.math.abs(value) >= 1_000_000 -> String.format(Locale.ROOT, "%.1e", value)
+        else -> String.format(Locale.ROOT, "%.2f", value).trimEnd('0').trimEnd('.')
+    }
+
+    private fun drawChartLegend(canvas: Canvas, rect: RectF, chart: RenderElement.Chart, scale: Float) {
+        val entries = if (chart.kind == ChartKind.PIE || chart.kind == ChartKind.DOUGHNUT ||
+            chart.kind == ChartKind.BAR && chart.varyColors && chart.series.size == 1 && chart.series[0].categories.any { it.isNotBlank() }
+        ) {
+            val series = chart.series.first()
+            series.categories.mapIndexedNotNull { index, name ->
+                name.takeIf { it.isNotBlank() }?.let { it to chart.pointColor(series, index) }
+            }
+        } else chart.series.map { it.name to if (chart.kind == ChartKind.LINE) it.strokeColor ?: it.color else it.color }
+        if (entries.isEmpty()) return
+        val label = chartLabelPaint(scale)
+        val swatch = Paint()
+        val baseline = rect.bottom - 9f * scale
+        var x = rect.left + 12f * scale
+        val maxX = rect.right - 12f * scale
+        for ((name, color) in entries) {
+            val text = if (name.length > 22) name.take(21) + "…" else name
+            val width = label.measureText(text) + 22f * scale
+            if (x + width > maxX - 8f * scale) {
+                if (x + label.measureText("…") <= maxX) canvas.drawText("…", x, baseline, label)
+                break
+            }
+            swatch.color = color
+            canvas.drawRect(x, baseline - 8f * scale, x + 8f * scale, baseline, swatch)
+            canvas.drawText(text, x + 11f * scale, baseline, label)
+            x += width
+        }
+    }
+
+    private fun drawScatterChart(canvas: Canvas, plot: RectF, chart: RenderElement.Chart, scale: Float) {
+        var minX = Double.POSITIVE_INFINITY
+        var maxX = Double.NEGATIVE_INFINITY
+        var minY = Double.POSITIVE_INFINITY
+        var maxY = Double.NEGATIVE_INFINITY
+        for (series in chart.series) for (i in 0 until minOf(series.values.size, series.xValues.size)) {
+            val x = series.xValues[i].toDouble()
+            val y = series.values[i].toDouble()
+            if (!x.isFinite() || !y.isFinite()) continue
+            minX = minOf(minX, x); maxX = maxOf(maxX, x)
+            minY = minOf(minY, y); maxY = maxOf(maxY, y)
+        }
+        if (!minX.isFinite()) return
+        val (left, right) = chart.xAxis.resolve(minX, maxX)
+        val (bottom, top) = chart.yAxis.resolve(minY, maxY)
+        fun px(x: Double) = plot.left + ((x - left) / (right - left)).toFloat() * plot.width()
+        fun py(y: Double) = plot.bottom - ((y - bottom) / (top - bottom)).toFloat() * plot.height()
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(226, 232, 240); strokeWidth = scale }
+        val label = chartLabelPaint(scale)
+        for (step in 0..4) {
+            val x = left + (right - left) * step / 4
+            val y = bottom + (top - bottom) * step / 4
+            val xPixel = px(x)
+            val yPixel = py(y)
+            canvas.drawLine(xPixel, plot.top, xPixel, plot.bottom, paint)
+            canvas.drawLine(plot.left, yPixel, plot.right, yPixel, paint)
+            label.textAlign = Paint.Align.CENTER
+            canvas.drawText(chartNumber(x), xPixel, plot.bottom + 16f * scale, label)
+            label.textAlign = Paint.Align.RIGHT
+            canvas.drawText(chartNumber(y), plot.left - 4f * scale, yPixel + 4f * scale, label)
+        }
+        val clipped = canvas.save()
+        try {
+            canvas.clipRect(plot)
+            for (series in chart.series) {
+                paint.color = series.color
+                for (i in 0 until minOf(series.xValues.size, series.values.size)) {
+                    val x = series.xValues[i].toDouble()
+                    val y = series.values[i].toDouble()
+                    if (x in left..right && y in bottom..top) {
+                        paint.color = series.pointColors[i] ?: series.color
+                        canvas.drawCircle(px(x), py(y), 4f * scale, paint)
+                    }
+                }
+            }
+        } finally { canvas.restoreToCount(clipped) }
     }
 
     private fun drawParagraphsWithStaticLayout(
@@ -2343,12 +2725,10 @@ class PoiSlideBitmapRenderer @Inject constructor(
                             run.isItalic -> Typeface.ITALIC
                             else -> Typeface.NORMAL
                         }
-                        builder.setSpan(StyleSpan(style), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        builder.setSpan(PresentationFontSpan(PresentationFonts.typeface(run.fontFamily, style)),
+                            start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         if (run.isUnderline) {
                             builder.setSpan(UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        }
-                        run.fontFamily?.takeIf { it.isNotBlank() }?.let { family ->
-                            builder.setSpan(TypefaceSpan(family), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         }
                         builder.setSpan(
                             ForegroundColorSpan(run.color ?: defaultColor),
@@ -2410,7 +2790,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
         element: RenderElement.Image,
         targetWidth: Int
     ) {
-        drawImagePayload(canvas, rect, element.image, element.crop)
+        drawImagePayload(canvas, rect, element.image, element.crop, element.fallbackImage)
         element.strokeColor?.let { stroke ->
             val strokePx = (((element.strokeWidthEmu ?: 12_700L).toFloat() / DEFAULT_SLIDE_WIDTH_EMU.toFloat()) * targetWidth)
                 .coerceIn(1.5f, 12f)
@@ -2427,9 +2807,18 @@ class PoiSlideBitmapRenderer @Inject constructor(
         canvas: Canvas,
         rect: RectF,
         image: ImagePayload,
-        crop: CropFractions?
+        crop: CropFractions?,
+        fallback: ImagePayload? = null
     ) {
-        val bitmap = decodePictureBytes(image.bytes, rect.width().roundToInt(), rect.height().roundToInt()) ?: return
+        val width = rect.width().roundToInt()
+        val height = rect.height().roundToInt()
+        val bitmap = when (image.contentType?.lowercase(Locale.ROOT)) {
+            "image/svg+xml" -> PptxSvgRenderer.render(image.bytes, width, height)
+                ?: fallback?.let { decodePictureBytes(it.bytes, width, height) }
+            "image/emf", "image/x-emf" -> LegacyEmfPreview.render(image.bytes, width, height)
+            "image/wmf", "image/x-wmf" -> LegacyWmfPreview.render(image.bytes, width, height)
+            else -> decodePictureBytes(image.bytes, width, height)
+        } ?: return
         try {
             val srcRect = if (crop != null) {
                 val left = (bitmap.width * crop.left.coerceIn(0f, 0.9f)).roundToInt()
@@ -2458,12 +2847,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
 
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        var sample = 1
-        while ((bounds.outWidth / sample) > targetWidth.coerceAtLeast(1) * 2 ||
-            (bounds.outHeight / sample) > targetHeight.coerceAtLeast(1) * 2
-        ) {
-            sample *= 2
-        }
+        val sample = slideImageSampleSize(bounds.outWidth, bounds.outHeight, targetWidth, targetHeight)
 
         val decodeStream = ByteArrayInputStream(bytes)
         return try {
@@ -2516,24 +2900,43 @@ class PoiSlideBitmapRenderer @Inject constructor(
     }
 
     private fun countPptxSlides(uri: Uri): Int {
-        val input = openInputStream(uri) ?: return 0
+        val bytes = validateOfficeArchive(uri)
+        return countValidatedPptxSlides(bytes)
+    }
+
+    private fun countValidatedPptxSlides(bytes: ByteArray): Int {
         val slideEntryPattern = Regex("""ppt/slides/slide\d+\.xml""")
         var count = 0
-        try {
-            ZipInputStream(BufferedInputStream(input)).use { zip ->
-                while (count < MAX_SLIDES) {
-                    val entry = zip.nextEntry ?: break
-                    val entryName = entry.name.orEmpty()
-                    if (!entry.isDirectory && slideEntryPattern.matches(entryName)) {
-                        count += 1
-                    }
-                    zip.closeEntry()
-                }
+        val presentation = DocumentLimits.readOfficeEntries(ByteArrayInputStream(bytes), include = { name ->
+            if (slideEntryPattern.matches(name)) {
+                count++
+                check(count <= MAX_SLIDES) { "Presentation exceeds the $MAX_SLIDES slide limit." }
             }
-        } finally {
-            input.close()
+            name == "ppt/presentation.xml"
+        })["ppt/presentation.xml"]
+        return presentation?.let(::parseOrderedSlideRelIds)?.size ?: count
+    }
+
+    private fun readBoundedPresentation(uri: Uri): ByteArray = ByteArrayOutputStream().use { output ->
+        (openInputStream(uri) ?: throw IllegalStateException("Unable to open presentation file.")).use { input ->
+            DocumentLimits.copy(input, output, DocumentLimits.MAX_DOCUMENT_BYTES)
         }
-        return count
+        output.toByteArray()
+    }
+
+    private fun validateOfficeArchive(uri: Uri, limits: OfficeZipLimits = OfficeZipLimits()): ByteArray {
+        val bytes = readBoundedPresentation(uri)
+        // No early exit: unused XML/media must also fit expansion/count budgets.
+        val entries = DocumentLimits.readOfficeEntries(ByteArrayInputStream(bytes), limits, include = { true })
+        entries.forEach { (name, content) ->
+            if (name.endsWith(".xml", ignoreCase = true) && content.size > MAX_SLIDE_XML_BYTES) {
+                throw IOException("Presentation XML exceeds the $MAX_SLIDE_XML_BYTES byte limit: $name")
+            }
+        }
+        check(entries.keys.count { Regex("""ppt/slides/slide\d+\.xml""").matches(it) } <= MAX_SLIDES) {
+            "Presentation exceeds the $MAX_SLIDES slide limit."
+        }
+        return bytes
     }
 
     private fun readPartOrNull(
@@ -2541,10 +2944,8 @@ class PoiSlideBitmapRenderer @Inject constructor(
         partName: String,
         maxBytes: Int
     ): ByteArray? {
-        return runCatching {
-            val part = packageHandle.getPart(PackagingURIHelper.createPartName(partName))
-            readPartBytes(part, maxBytes)
-        }.getOrNull()
+        val part = packageHandle.getPart(PackagingURIHelper.createPartName(partName)) ?: return null
+        return readPartBytes(part, maxBytes)
     }
 
     private fun readPartBytes(part: PackagePart, maxBytes: Int): ByteArray {
@@ -2608,7 +3009,7 @@ class PoiSlideBitmapRenderer @Inject constructor(
         const val MAX_SLIDE_XML_BYTES = 4 * 1024 * 1024
         const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
         const val MAX_SLIDES = 300
-        const val MAX_IMAGES_PER_LEGACY_SLIDE = 6
+        const val MAX_IMAGES_PER_LEGACY_SLIDE = 64
     }
 }
 
@@ -2636,6 +3037,7 @@ private data class PlaceholderSpec(
     val idx: String?,
     val rect: EmuRect?,
     val fontSize: Float?,
+    val fontFamily: String?,
     val textColor: Int?,
     val textAlign: TextAlignMode?,
     val verticalAnchor: VerticalAnchor?
@@ -2653,6 +3055,7 @@ private data class PlaceholderSpec(
             idx = idx ?: fallback.idx,
             rect = rect ?: fallback.rect,
             fontSize = fontSize ?: fallback.fontSize,
+            fontFamily = fontFamily ?: fallback.fontFamily,
             textColor = textColor ?: fallback.textColor,
             textAlign = textAlign ?: fallback.textAlign,
             verticalAnchor = verticalAnchor ?: fallback.verticalAnchor
@@ -2723,18 +3126,45 @@ private data class MutableCustomPath(
 private enum class ChartKind {
     BAR,
     LINE,
-    PIE
+    AREA,
+    SCATTER,
+    PIE,
+    DOUGHNUT
+}
+
+private data class ChartAxisBounds(val min: Double? = null, val max: Double? = null) {
+    fun resolve(dataMin: Double, dataMax: Double): Pair<Double, Double> {
+        val low = min ?: dataMin
+        val high = max ?: dataMax
+        if ((high - low).isFinite() && high > low) return low to high
+        if (dataMax > dataMin) return dataMin to dataMax
+        val padding = kotlin.math.abs(dataMin).coerceAtLeast(1.0) * .1
+        return dataMin - padding to dataMax + padding
+    }
 }
 
 private data class ChartSeriesData(
     val name: String,
     val categories: List<String>,
     val values: List<Float>,
-    val color: Int
+    val color: Int,
+    val xValues: List<Float> = emptyList(),
+    val strokeColor: Int? = null,
+    val pointColors: Map<Int, Int> = emptyMap()
 )
+
+private data class DrawingTransform(
+    val rect: EmuRect, val rotation: Float, val flipH: Boolean, val flipV: Boolean, val scaleRatio: Double
+) {
+    companion object {
+        fun create(rect: EmuRect, rotation: Float, flipH: Boolean, flipV: Boolean, scaleRatio: Double): DrawingTransform? =
+            if (rotation == 0f && !flipH && !flipV) null else DrawingTransform(rect, rotation % 360f, flipH, flipV, scaleRatio)
+    }
+}
 
 private sealed interface RenderElement {
     val rect: EmuRect
+    val transforms: List<DrawingTransform>
 
     data class ShapeWithText(
         override val rect: EmuRect,
@@ -2755,7 +3185,8 @@ private sealed interface RenderElement {
         val isBold: Boolean = false,
         val textColor: Int = Color.rgb(20, 20, 20),
         val align: TextAlignMode = TextAlignMode.START,
-        val verticalAnchor: VerticalAnchor = VerticalAnchor.TOP
+        val verticalAnchor: VerticalAnchor = VerticalAnchor.TOP,
+        override val transforms: List<DrawingTransform> = emptyList()
     ) : RenderElement
 
     data class Image(
@@ -2763,13 +3194,17 @@ private sealed interface RenderElement {
         val image: ImagePayload,
         val crop: CropFractions? = null,
         val strokeColor: Int? = null,
-        val strokeWidthEmu: Long? = null
+        val strokeWidthEmu: Long? = null,
+        val fallbackImage: ImagePayload? = null,
+        override val transforms: List<DrawingTransform> = emptyList()
     ) : RenderElement
 
     data class Table(
         override val rect: EmuRect,
         val rows: List<MutableTableRow>,
-        val columnWidths: List<Long>
+        val columnWidths: List<Long>,
+        override val transforms: List<DrawingTransform> = emptyList(),
+        val style: TableStyle = TableStyle()
     ) : RenderElement
 
     data class Connector(
@@ -2780,15 +3215,31 @@ private sealed interface RenderElement {
         val hasEndArrow: Boolean,
         val isDashed: Boolean = false,
         val flipH: Boolean = false,
-        val flipV: Boolean = false
+        val flipV: Boolean = false,
+        override val transforms: List<DrawingTransform> = emptyList()
     ) : RenderElement
 
     data class Chart(
         override val rect: EmuRect,
         val title: String,
         val kind: ChartKind,
-        val series: List<ChartSeriesData>
-    ) : RenderElement
+        val series: List<ChartSeriesData>,
+        val horizontal: Boolean = false,
+        val stacked: Boolean = false,
+        val hole: Float = .5f,
+        val firstAngle: Float = 0f,
+        val showLegend: Boolean = false,
+        val palette: List<Int>,
+        val varyColors: Boolean = false,
+        val xAxis: ChartAxisBounds = ChartAxisBounds(),
+        val yAxis: ChartAxisBounds = ChartAxisBounds(),
+        override val transforms: List<DrawingTransform> = emptyList()
+    ) : RenderElement {
+        fun pointColor(series: ChartSeriesData, index: Int): Int = series.pointColors[index]
+            ?: if (varyColors && (kind == ChartKind.PIE || kind == ChartKind.DOUGHNUT || kind == ChartKind.BAR && this.series.size == 1)) {
+                palette[index % palette.size]
+            } else series.color
+    }
 }
 
 private enum class MutableRenderKind {
@@ -2930,6 +3381,7 @@ private data class MutableRenderShape(
     val text: StringBuilder = StringBuilder(),
     val paragraphs: MutableList<TextParagraphData> = mutableListOf(),
     var imageRelationshipId: String? = null,
+    var svgRelationshipId: String? = null,
     var cropRect: CropFractions? = null,
     var isPlaceholder: Boolean = false,
     var placeholderType: String? = null,
@@ -2962,7 +3414,10 @@ private data class MutableGraphicFrame(
     var height: Long = 0L,
     var chartRelId: String? = null,
     var diagramDataRelId: String? = null,
-    var diagramDrawingRelId: String? = null
+    var diagramDrawingRelId: String? = null,
+    var rotation: Float = 0f,
+    var flipH: Boolean = false,
+    var flipV: Boolean = false
 ) {
     fun toRect(): EmuRect = EmuRect(x, y, width, height)
 }
@@ -2977,12 +3432,58 @@ private data class MutableGroupTransform(
     var childWidth: Long = DEFAULT_SLIDE_WIDTH_EMU,
     var childHeight: Long = DEFAULT_SLIDE_HEIGHT_EMU,
     var hasGroupPos: Boolean = false,
-    var hasGroupExt: Boolean = false
+    var hasGroupExt: Boolean = false,
+    var rotation: Float = 0f,
+    var flipH: Boolean = false,
+    var flipV: Boolean = false
 )
 
 private data class MutableTable(
     val columnWidths: MutableList<Long> = mutableListOf(),
-    val rows: MutableList<MutableTableRow> = mutableListOf()
+    val rows: MutableList<MutableTableRow> = mutableListOf(),
+    var style: TableStyle = TableStyle()
+)
+
+private data class TableStyle(
+    val firstRow: Boolean = false,
+    val lastRow: Boolean = false,
+    val firstCol: Boolean = false,
+    val lastCol: Boolean = false,
+    val bandRows: Boolean = false,
+    val bandCols: Boolean = false,
+    val accent: Int? = null,
+    val legacy: Boolean = false
+) {
+    fun isHeader(row: Int, col: Int, lastRowIndex: Int, lastColIndex: Int) =
+        (firstRow && row == 0) || (lastRow && row == lastRowIndex) ||
+            (firstCol && col == 0) || (lastCol && col == lastColIndex)
+
+    fun isBanded(row: Int, col: Int): Boolean {
+        val bodyRow = row - if (firstRow) 1 else 0
+        val bodyCol = col - if (firstCol) 1 else 0
+        return (bandRows && bodyRow >= 0 && bodyRow % 2 == 0) ||
+            (bandCols && bodyCol >= 0 && bodyCol % 2 == 0)
+    }
+}
+
+private enum class TableBorderSide(val tag: String) {
+    LEFT("lnL"), RIGHT("lnR"), TOP("lnT"), BOTTOM("lnB")
+}
+
+private data class TableCellBorder(
+    val widthEmu: Long?,
+    var color: Int? = null,
+    var dash: String? = null
+) {
+    val isVisible: Boolean get() = color?.let { Color.alpha(it) != 0 } ?: true
+}
+
+private data class TableCellPlacement(
+    val cell: MutableTableCell?,
+    val row: Int,
+    val col: Int,
+    val endRow: Int,
+    val endCol: Int
 )
 
 private data class MutableTableRow(
@@ -2994,7 +3495,7 @@ private data class MutableTableCell(
     val text: StringBuilder = StringBuilder(),
     val paragraphs: MutableList<TextParagraphData> = mutableListOf(),
     var fillColor: Int? = null,
-    var borderColor: Int? = null,
+    val borders: MutableMap<TableBorderSide, TableCellBorder> = mutableMapOf(),
     var textColor: Int? = null,
     var fontSize: Float? = 13f,
     var fontFamily: String? = "sans-serif",
@@ -3169,6 +3670,17 @@ private fun isTitlePlaceholder(placeholderType: String?): Boolean {
     }
 }
 
+private fun List<MutableGroupTransform>.scaleRatio(): Double = fold(1.0) { ratio, group ->
+    ratio * (group.width.toDouble() / group.childWidth) / (group.height.toDouble() / group.childHeight)
+}
+
+private fun List<MutableGroupTransform>.drawingTransforms(): List<DrawingTransform> = mapIndexedNotNull { index, group ->
+    if (group.rotation == 0f && !group.flipH && !group.flipV) null else {
+        val bounds = transformEmuRect(EmuRect(group.x, group.y, group.width, group.height), subList(0, index))
+        DrawingTransform.create(bounds, group.rotation, group.flipH, group.flipV, subList(0, index).scaleRatio())
+    }
+}
+
 private fun transformEmuRect(rect: EmuRect, groupStack: List<MutableGroupTransform>): EmuRect {
     var x = rect.x.toFloat()
     var y = rect.y.toFloat()
@@ -3257,15 +3769,23 @@ private fun XmlPullParser.attr(attributeLocalName: String): String? {
 }
 
 private fun InputStream.readBoundedBytes(limit: Int): ByteArray {
-    val output = ByteArrayOutputStream()
-    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-    var total = 0
-    while (true) {
-        val read = read(buffer)
-        if (read <= 0) break
-        total += read
-        if (total > limit) break
-        output.write(buffer, 0, read)
+    require(limit >= 0) { "Byte limit must not be negative." }
+    return ByteArrayOutputStream().use { output ->
+        DocumentLimits.copy(this, output, limit.toLong())
+        output.toByteArray()
     }
-    return output.toByteArray()
+}
+
+/** Oversized destinations must not make BitmapFactory decode a full-resolution source. */
+internal fun slideImageSampleSize(width: Int, height: Int, targetWidth: Int, targetHeight: Int): Int {
+    val maxWidth = 2L * targetWidth.coerceAtLeast(1)
+    val maxHeight = 2L * targetHeight.coerceAtLeast(1)
+    val maxPixels = 4L * 1024 * 1024
+    var sample = 1
+    while (true) {
+        val sampledWidth = (width.toLong() + sample - 1) / sample
+        val sampledHeight = (height.toLong() + sample - 1) / sample
+        if (sampledWidth <= maxWidth && sampledHeight <= maxHeight && sampledWidth * sampledHeight <= maxPixels) return sample
+        sample *= 2
+    }
 }

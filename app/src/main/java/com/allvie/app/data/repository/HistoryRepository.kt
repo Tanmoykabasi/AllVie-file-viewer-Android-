@@ -44,6 +44,9 @@ class HistoryRepository @Inject constructor(
         }
     }
 
+    suspend fun referencedUris(): Set<String> =
+        (bookmarkDao.allUris() + recentDao.allUris()).toSet()
+
     suspend fun addRecent(file: FileItem) {
         recentDao.insert(file.toRecentEntity())
     }

@@ -17,8 +17,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -69,6 +67,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,16 +75,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontFamily
@@ -96,7 +99,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -105,6 +107,9 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import com.allvie.app.data.repository.ExternalFileImporter
+import com.allvie.app.data.repository.HistoryRepository
+import kotlinx.coroutines.CancellationException
 import com.allvie.app.data.repository.FileRepository
 import com.allvie.app.data.repository.DocxRenderer
 import com.allvie.app.data.repository.PoiSlideBitmapRenderer
@@ -115,12 +120,10 @@ import com.allvie.app.ui.components.EmptyState
 import com.allvie.app.ui.theme.allVieOutlineColor
 import com.allvie.app.ui.theme.allViePanelColor
 import com.allvie.app.util.shareFile
-import com.github.barteksc.pdfviewer.PDFView
-import com.github.barteksc.pdfviewer.util.FitPolicy
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.File
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 import javax.inject.Inject
@@ -148,8 +151,8 @@ private enum class PresentationMode {
 
 private const val PRESENTATION_RENDER_WIDTH = 1920
 private const val PRESENTATION_RENDER_HEIGHT = 1080
-private const val DOCX_RENDER_WIDTH = 1440
-private const val DOCX_RENDER_HEIGHT = 1864
+internal const val DOCX_RENDER_WIDTH = 1440
+internal const val DOCX_RENDER_HEIGHT = 1864
 private const val HEADER_SCROLL_THRESHOLD_PX = 8
 private val VIEWER_HEADER_OVERLAY_TOP_PADDING = 92.dp
 private const val LAZY_LIST_SCROLL_INDEX_WEIGHT = 100_000
@@ -165,25 +168,33 @@ data class ViewerUiState(
     val error: String? = null
 )
 
+internal fun viewerFileFromArguments(savedStateHandle: SavedStateHandle): FileItem {
+    val name = savedStateHandle.get<String>("name").orEmpty()
+    val mime = savedStateHandle.get<String>("mime").orEmpty()
+    return FileItem(
+        uriString = savedStateHandle.get<String>("uri").orEmpty(),
+        displayName = name.ifBlank { "Untitled" },
+        mimeType = mime,
+        category = FileCategory.resolve(savedStateHandle.get<String>("category"), mime, name),
+        size = savedStateHandle.get<Long>("size") ?: 0L,
+        lastModified = savedStateHandle.get<Long>("modified") ?: 0L,
+        pathLabel = savedStateHandle.get<String>("path").orEmpty()
+    )
+}
+
 @HiltViewModel
 class ViewerViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val fileRepository: FileRepository,
     private val docxRenderer: DocxRenderer,
-    private val slideBitmapRenderer: PoiSlideBitmapRenderer
+    private val slideBitmapRenderer: PoiSlideBitmapRenderer,
+    private val historyRepository: HistoryRepository,
+    private val importer: ExternalFileImporter,
+    @ApplicationContext private val applicationContext: Context
 ) : ViewModel() {
 
-    private val rawName = Uri.decode(savedStateHandle.get<String>("name").orEmpty())
-    private val rawMimeType = Uri.decode(savedStateHandle.get<String>("mime").orEmpty())
-    private val file = FileItem(
-        uriString = Uri.decode(savedStateHandle.get<String>("uri").orEmpty()),
-        displayName = rawName.ifBlank { "Untitled" },
-        mimeType = rawMimeType,
-        category = FileCategory.resolve(savedStateHandle.get<String>("category"), rawMimeType, rawName),
-        size = 0,
-        lastModified = 0,
-        pathLabel = ""
-    )
+    private val file = viewerFileFromArguments(savedStateHandle)
+    private var recentRecorded = false
 
     private val officeKind = detectOfficeKind(file.displayName, file.mimeType)
     private var preloadJob: Job? = null
@@ -201,12 +212,34 @@ class ViewerViewModel @Inject constructor(
 
     init {
         if (file.uriString.isNotBlank()) {
+            importer.retain(file.uriString)
             when (file.category) {
                 FileCategory.TEXT -> loadTextContent()
                 FileCategory.OFFICE -> loadOfficeContent()
                 else -> Unit
             }
         }
+    }
+
+    /** Shared success boundary used by native PDF and text/Office loaders. */
+    fun onContentOpened() {
+        if (recentRecorded || file.uriString.isBlank()) return
+        recentRecorded = true
+        viewModelScope.launch {
+            try {
+                historyRepository.addRecent(file)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                recentRecorded = false
+                Toast.makeText(applicationContext, "Opened document, but unable to save it to Recents.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        importer.release(file.uriString)
+        super.onCleared()
     }
 
     private fun loadTextContent() {
@@ -222,7 +255,9 @@ class ViewerViewModel @Inject constructor(
                     isLoading = false,
                     error = null
                 )
+                onContentOpened()
             }.onFailure { throwable ->
+                if (throwable is CancellationException) throw throwable
                 _uiState.value = _uiState.value.copy(
                     textContent = null,
                     tableRows = emptyList(),
@@ -237,6 +272,11 @@ class ViewerViewModel @Inject constructor(
 
     private fun loadOfficeContent() {
         viewModelScope.launch {
+            if (officeKind == OfficeKind.SPREADSHEET && spreadsheetFormat(file.displayName, file.mimeType) != null) {
+                // The native reader owns its cancellable workbook session and records successful sheet opens.
+                _uiState.value = _uiState.value.copy(isLoading = false, error = null)
+                return@launch
+            }
             if (officeKind == OfficeKind.PRESENTATION) {
                 loadPresentationContent()
                 return@launch
@@ -280,7 +320,9 @@ class ViewerViewModel @Inject constructor(
                         )
                     }
                 }
+                onContentOpened()
             }.onFailure { throwable ->
+                if (throwable is CancellationException) throw throwable
                 _uiState.value = _uiState.value.copy(
                     textContent = null,
                     tableRows = emptyList(),
@@ -316,6 +358,7 @@ class ViewerViewModel @Inject constructor(
                 }
             )
         }.onFailure { throwable ->
+            if (throwable is CancellationException) throw throwable
             _uiState.value = _uiState.value.copy(
                 textContent = null,
                 tableRows = emptyList(),
@@ -367,7 +410,9 @@ class ViewerViewModel @Inject constructor(
                             null
                         }
                     )
+                    if (_uiState.value.error == null) onContentOpened()
                 }.onFailure { throwable ->
+                    if (throwable is CancellationException) throw throwable
                     _uiState.value = _uiState.value.copy(
                         textContent = null,
                         tableRows = emptyList(),
@@ -379,6 +424,7 @@ class ViewerViewModel @Inject constructor(
                 }
             }
         }.onFailure { throwable ->
+            if (throwable is CancellationException) throw throwable
             _uiState.value = _uiState.value.copy(
                 textContent = null,
                 tableRows = emptyList(),
@@ -396,15 +442,24 @@ class ViewerViewModel @Inject constructor(
         targetHeight: Int,
         darkMode: Boolean
     ): Bitmap? {
-        return docxRenderer.renderPageBitmap(
-            uriString = file.uriString,
-            displayName = file.displayName,
-            mimeType = file.mimeType,
-            position = position,
-            targetWidth = targetWidth,
-            targetHeight = targetHeight,
-            darkMode = darkMode
-        )
+        return try {
+            val bitmap = docxRenderer.renderPageBitmap(
+                uriString = file.uriString,
+                displayName = file.displayName,
+                mimeType = file.mimeType,
+                position = position,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+                darkMode = darkMode
+            )
+            if (bitmap != null && !bitmap.isRecycled) withContext(Dispatchers.Main) { onContentOpened() }
+            bitmap
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            _uiState.value = _uiState.value.copy(error = failure.message ?: "Unable to render this document page.")
+            null
+        }
     }
 
     fun preloadDocumentPages(
@@ -417,16 +472,22 @@ class ViewerViewModel @Inject constructor(
         if (pageCount <= 0) return
         documentPreloadJob?.cancel()
         documentPreloadJob = viewModelScope.launch {
-            docxRenderer.preloadAround(
-                uriString = file.uriString,
-                displayName = file.displayName,
-                mimeType = file.mimeType,
-                centerPosition = centerPosition.coerceIn(0, pageCount - 1),
-                pageCount = pageCount,
-                targetWidth = targetWidth,
-                targetHeight = targetHeight,
-                darkMode = darkMode
-            )
+            try {
+                docxRenderer.preloadAround(
+                    uriString = file.uriString,
+                    displayName = file.displayName,
+                    mimeType = file.mimeType,
+                    centerPosition = centerPosition.coerceIn(0, pageCount - 1),
+                    pageCount = pageCount,
+                    targetWidth = targetWidth,
+                    targetHeight = targetHeight,
+                    darkMode = darkMode
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                _uiState.value = _uiState.value.copy(error = failure.message ?: "Unable to render this document.")
+            }
         }
     }
 
@@ -435,14 +496,23 @@ class ViewerViewModel @Inject constructor(
         targetWidth: Int,
         targetHeight: Int
     ): Bitmap? {
-        return slideBitmapRenderer.renderSlideBitmap(
-            uriString = file.uriString,
-            displayName = file.displayName,
-            mimeType = file.mimeType,
-            position = position,
-            targetWidth = targetWidth,
-            targetHeight = targetHeight
-        )
+        return try {
+            val bitmap = slideBitmapRenderer.renderSlideBitmap(
+                uriString = file.uriString,
+                displayName = file.displayName,
+                mimeType = file.mimeType,
+                position = position,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight
+            )
+            if (bitmap != null && !bitmap.isRecycled) withContext(Dispatchers.Main) { onContentOpened() }
+            bitmap
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            _uiState.value = _uiState.value.copy(error = failure.message ?: "Unable to render this slide.")
+            null
+        }
     }
 
     fun preloadPresentationSlides(
@@ -454,15 +524,21 @@ class ViewerViewModel @Inject constructor(
         if (slideCount <= 0) return
         preloadJob?.cancel()
         preloadJob = viewModelScope.launch {
-            slideBitmapRenderer.preloadAround(
-                uriString = file.uriString,
-                displayName = file.displayName,
-                mimeType = file.mimeType,
-                centerPosition = centerPosition.coerceIn(0, slideCount - 1),
-                slideCount = slideCount,
-                targetWidth = targetWidth,
-                targetHeight = targetHeight
-            )
+            try {
+                slideBitmapRenderer.preloadAround(
+                    uriString = file.uriString,
+                    displayName = file.displayName,
+                    mimeType = file.mimeType,
+                    centerPosition = centerPosition.coerceIn(0, slideCount - 1),
+                    slideCount = slideCount,
+                    targetWidth = targetWidth,
+                    targetHeight = targetHeight
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                _uiState.value = _uiState.value.copy(error = failure.message ?: "Unable to render this presentation.")
+            }
         }
     }
 
@@ -525,6 +601,31 @@ fun ViewerScreen(
     viewModel: ViewerViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    ViewerScreenContent(
+        state = state,
+        onBack = onBack,
+        onContentOpened = viewModel::onContentOpened,
+        renderDocumentPageBitmap = viewModel::renderDocumentPageBitmap,
+        preloadDocumentPages = viewModel::preloadDocumentPages,
+        renderPresentationSlideBitmap = viewModel::renderPresentationSlideBitmap,
+        preloadPresentationSlides = viewModel::preloadPresentationSlides,
+        clearPresentationRenderCache = viewModel::clearPresentationRenderCache,
+        clearDocumentRenderCache = viewModel::clearDocumentRenderCache
+    )
+}
+
+@Composable
+internal fun ViewerScreenContent(
+    state: ViewerUiState,
+    onBack: () -> Unit,
+    onContentOpened: () -> Unit = {},
+    renderDocumentPageBitmap: suspend (Int, Int, Int, Boolean) -> Bitmap? = { _, _, _, _ -> null },
+    preloadDocumentPages: (Int, Int, Int, Int, Boolean) -> Unit = { _, _, _, _, _ -> },
+    renderPresentationSlideBitmap: suspend (Int, Int, Int) -> Bitmap? = { _, _, _ -> null },
+    preloadPresentationSlides: (Int, Int) -> Unit = { _, _ -> },
+    clearPresentationRenderCache: () -> Unit = {},
+    clearDocumentRenderCache: () -> Unit = {}
+) {
     val context = LocalContext.current
     val officeKind = remember(state.file.displayName, state.file.mimeType) {
         detectOfficeKind(state.file.displayName, state.file.mimeType)
@@ -536,24 +637,48 @@ fun ViewerScreen(
     val presentationMode = PresentationMode.entries.getOrElse(presentationModeIndex) { PresentationMode.LIST }
     var activeSlide by rememberSaveable(state.file.uriString) { mutableIntStateOf(0) }
     val isImmersivePresentation = isPresentationViewer && presentationMode != PresentationMode.LIST
+    var documentPageViewerVisible by rememberSaveable(state.file.uriString) { mutableStateOf(false) }
+    var activeDocumentPage by rememberSaveable(state.file.uriString) { mutableIntStateOf(0) }
+    val isDocumentViewer = state.file.category == FileCategory.OFFICE && officeKind == OfficeKind.DOCUMENT
+    // Match the content branch: no DOCX overlay exists during global loading/error/unavailability.
+    val documentPreviewAvailable = isDocumentViewer && !state.isLoading && state.error == null &&
+        state.documentPageCount > 0
+    val isImmersiveDocument = documentPreviewAvailable && documentPageViewerVisible
+    val isSpreadsheetViewer = state.file.category == FileCategory.OFFICE && officeKind == OfficeKind.SPREADSHEET
     var headerVisible by rememberSaveable(state.file.uriString) { mutableStateOf(true) }
     val headerHeight = 64.dp
+    val headerMargin = 16.dp
     val headerOffsetY by animateDpAsState(
-        targetValue = if (headerVisible) 0.dp else -headerHeight,
+        targetValue = if (isSpreadsheetViewer || headerVisible) 0.dp else -headerHeight,
         label = "viewerHeaderOffset"
     )
+    val isOfficePageHeader = isPresentationViewer || isDocumentViewer
+    // Remove the Office header once it is out of view, including its drawing and touch targets.
+    val showHeader = !isOfficePageHeader || headerVisible || headerOffsetY > -headerHeight
 
     fun handleViewerScroll(delta: Int) {
+        if (isSpreadsheetViewer) return
         when {
             delta > HEADER_SCROLL_THRESHOLD_PX -> headerVisible = false
             delta < -HEADER_SCROLL_THRESHOLD_PX -> headerVisible = true
         }
     }
 
+    LaunchedEffect(state.file.uriString, documentPreviewAvailable, state.documentPageCount) {
+        if (!documentPreviewAvailable) {
+            activeDocumentPage = 0
+            documentPageViewerVisible = false
+            // Unlike an ordinary close, this removes the list and its scroll-to-reveal navigation.
+            if (isDocumentViewer) headerVisible = true
+        } else {
+            activeDocumentPage = activeDocumentPage.coerceIn(0, state.documentPageCount - 1)
+        }
+    }
+
     DisposableEffect(state.file.uriString) {
         onDispose {
-            viewModel.clearPresentationRenderCache()
-            viewModel.clearDocumentRenderCache()
+            clearPresentationRenderCache()
+            clearDocumentRenderCache()
         }
     }
 
@@ -586,15 +711,20 @@ fun ViewerScreen(
                 }
 
                 state.file.category == FileCategory.PDF -> {
-                    PdfViewer(
+                    NativePdfViewer(
                         file = state.file,
-                        onScrollDelta = ::handleViewerScroll
+                        onScrollDelta = ::handleViewerScroll,
+                        onOpened = onContentOpened,
+                        onOpenExternally = {
+                            if (!openPdfExternally(context, state.file)) {
+                                Toast.makeText(context, "Unable to open this PDF with another app.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     )
                 }
 
                 state.file.category == FileCategory.TEXT -> {
                     PlainTextPreview(
-                        title = "Text Preview",
                         content = state.textContent.orEmpty(),
                         onScrollDelta = ::handleViewerScroll
                     )
@@ -603,7 +733,20 @@ fun ViewerScreen(
                 state.file.category == FileCategory.OFFICE -> {
                     when (officeKind) {
                         OfficeKind.SPREADSHEET -> {
-                            if (state.tableRows.isNotEmpty()) {
+                            if (spreadsheetFormat(state.file.displayName, state.file.mimeType) != null) {
+                                NativeWorkbookViewer(
+                                    file = state.file,
+                                    onScrollDelta = ::handleViewerScroll,
+                                    onOpened = onContentOpened,
+                                    modifier = Modifier.background(MaterialTheme.colorScheme.background)
+                                        .padding(top = headerMargin + headerHeight),
+                                    onOpenExternally = {
+                                        if (!openSpreadsheetExternally(context, state.file)) {
+                                            Toast.makeText(context, "No compatible spreadsheet app is available.", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                )
+                            } else if (state.tableRows.isNotEmpty()) {
                                 SpreadsheetPreview(
                                     title = "Spreadsheet Preview",
                                     rows = state.tableRows,
@@ -624,8 +767,8 @@ fun ViewerScreen(
                                 fallbackText = state.textContent.orEmpty(),
                                 mode = presentationMode,
                                 activeSlide = activeSlide,
-                                renderSlideBitmap = viewModel::renderPresentationSlideBitmap,
-                                preloadSlides = viewModel::preloadPresentationSlides,
+                                renderSlideBitmap = renderPresentationSlideBitmap,
+                                preloadSlides = preloadPresentationSlides,
                                 onOpenSlide = { target ->
                                     if (state.slides.isNotEmpty()) {
                                         activeSlide = target.coerceIn(0, state.slides.lastIndex)
@@ -643,12 +786,28 @@ fun ViewerScreen(
                         }
 
                         OfficeKind.DOCUMENT -> {
-                            DocxPreview(
-                                pageCount = state.documentPageCount,
-                                renderPageBitmap = viewModel::renderDocumentPageBitmap,
-                                preloadPages = viewModel::preloadDocumentPages,
-                                onScrollDelta = ::handleViewerScroll
-                            )
+                            key(state.file.uriString) {
+                                DocxPreview(
+                                    pageCount = state.documentPageCount,
+                                    renderPageBitmap = renderDocumentPageBitmap,
+                                    preloadPages = preloadDocumentPages,
+                                    onScrollDelta = ::handleViewerScroll,
+                                    currentPage = activeDocumentPage,
+                                    pageViewerVisible = isImmersiveDocument,
+                                    onOpenPage = { target ->
+                                        if (documentPreviewAvailable) {
+                                            activeDocumentPage = target.coerceIn(0, state.documentPageCount - 1)
+                                            documentPageViewerVisible = true
+                                        }
+                                    },
+                                    onPageChange = { target ->
+                                        if (state.documentPageCount > 0) {
+                                            activeDocumentPage = target.coerceIn(0, state.documentPageCount - 1)
+                                        }
+                                    },
+                                    onClosePageViewer = { documentPageViewerVisible = false }
+                                )
+                            }
                         }
 
                         OfficeKind.UNKNOWN -> {
@@ -671,12 +830,12 @@ fun ViewerScreen(
             }
         }
 
-        if (!isImmersivePresentation) {
+        if (showHeader && !isImmersivePresentation && !isImmersiveDocument) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .padding(16.dp)
+                    .padding(headerMargin)
                     .height(headerHeight)
                     .clipToBounds()
             ) {
@@ -684,12 +843,12 @@ fun ViewerScreen(
                     file = state.file,
                     isPresentation = isPresentationViewer,
                     canPlay = isPresentationViewer && state.slides.isNotEmpty(),
-                    shadowElevation = if (state.file.category == FileCategory.PDF) 0.dp else 6.dp,
+                    shadowElevation = if (isOfficePageHeader || state.file.category == FileCategory.PDF) 0.dp else 6.dp,
                     modifier = Modifier.offset(y = headerOffsetY),
                     onBack = onBack,
                     onShare = {
                         if (!shareFile(context, state.file)) {
-                            Toast.makeText(context, "No app available to share this file.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Unable to share this file.", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onPlay = {
@@ -716,7 +875,7 @@ private fun ViewerHeader(
     onPlay: () -> Unit
 ) {
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().testTag("viewer-header"),
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -1048,12 +1207,18 @@ private fun ScrollPositionSideBar(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun DocxPreview(
+internal fun DocxPreview(
     pageCount: Int,
     renderPageBitmap: suspend (Int, Int, Int, Boolean) -> Bitmap?,
     preloadPages: (Int, Int, Int, Int, Boolean) -> Unit,
-    onScrollDelta: (Int) -> Unit
+    onScrollDelta: (Int) -> Unit,
+    currentPage: Int = 0,
+    pageViewerVisible: Boolean = false,
+    onOpenPage: (Int) -> Unit = {},
+    onPageChange: (Int) -> Unit = {},
+    onClosePageViewer: () -> Unit = {}
 ) {
     if (pageCount <= 0) {
         Surface(
@@ -1074,7 +1239,8 @@ private fun DocxPreview(
     val listState = rememberSaveable(saver = LazyListState.Saver) {
         LazyListState()
     }
-    val isDarkDocument = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    // Preserve document colors independently of the app theme.
+    val isDarkDocument = false
     val listScrollPosition = (listState.firstVisibleItemIndex * LAZY_LIST_SCROLL_INDEX_WEIGHT) +
         listState.firstVisibleItemScrollOffset
 
@@ -1094,32 +1260,53 @@ private fun DocxPreview(
         )
     }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        shape = MaterialTheme.shapes.large,
-        color = Color.Black,
-        contentColor = MaterialTheme.colorScheme.onSurface
-    ) {
-        LazyColumn(
-            state = listState,
+    Box(Modifier.fillMaxSize()) {
+        Surface(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 10.dp,
-                top = VIEWER_HEADER_OVERLAY_TOP_PADDING,
-                end = 10.dp,
-                bottom = 18.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            shape = MaterialTheme.shapes.large,
+            color = Color.Black,
+            contentColor = MaterialTheme.colorScheme.onSurface
         ) {
-            items(count = pageCount, key = { index -> index }) { index ->
-                DocxPageBitmapCard(
-                    pageIndex = index,
-                    pageCount = pageCount,
-                    darkMode = isDarkDocument,
-                    renderPageBitmap = renderPageBitmap,
-                    modifier = Modifier.fillMaxWidth()
-                )
+            LazyColumn(
+                state = listState,
+                userScrollEnabled = !pageViewerVisible,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("docx-page-list")
+                    .semantics {
+                        stateDescription = "First visible page ${listState.firstVisibleItemIndex + 1}, offset ${listState.firstVisibleItemScrollOffset}"
+                        if (pageViewerVisible) invisibleToUser()
+                    },
+                contentPadding = PaddingValues(
+                    start = 10.dp,
+                    top = VIEWER_HEADER_OVERLAY_TOP_PADDING,
+                    end = 10.dp,
+                    bottom = 18.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(count = pageCount, key = { index -> index }) { index ->
+                    DocxPageBitmapCard(
+                        pageIndex = index,
+                        pageCount = pageCount,
+                        darkMode = isDarkDocument,
+                        renderPageBitmap = renderPageBitmap,
+                        onOpenPage = { if (!pageViewerVisible && index in 0 until pageCount) onOpenPage(index) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
+        }
+
+        if (pageViewerVisible) {
+            DocxPageViewer(
+                pageCount = pageCount,
+                currentPage = currentPage,
+                renderPageBitmap = renderPageBitmap,
+                preloadPages = preloadPages,
+                onPageChange = onPageChange,
+                onClose = onClosePageViewer
+            )
         }
     }
 }
@@ -1130,6 +1317,7 @@ private fun DocxPageBitmapCard(
     pageCount: Int,
     darkMode: Boolean,
     renderPageBitmap: suspend (Int, Int, Int, Boolean) -> Bitmap?,
+    onOpenPage: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var bitmap by remember(pageIndex, darkMode) { mutableStateOf<Bitmap?>(null) }
@@ -1138,12 +1326,17 @@ private fun DocxPageBitmapCard(
     LaunchedEffect(pageIndex, darkMode) {
         bitmap = null
         failed = false
-        bitmap = renderPageBitmap(pageIndex, DOCX_RENDER_WIDTH, DOCX_RENDER_HEIGHT, darkMode)
+        bitmap = withContext(Dispatchers.IO) {
+            renderPageBitmap(pageIndex, DOCX_RENDER_WIDTH, DOCX_RENDER_HEIGHT, darkMode)
+                ?.takeUnless { it.isRecycled }
+        }
         failed = bitmap == null
     }
 
     Surface(
-        modifier = modifier.aspectRatio(DOCX_RENDER_WIDTH.toFloat() / DOCX_RENDER_HEIGHT.toFloat()),
+        modifier = modifier
+            .aspectRatio(DOCX_RENDER_WIDTH.toFloat() / DOCX_RENDER_HEIGHT.toFloat())
+            .clickable(onClick = onOpenPage),
         shape = RoundedCornerShape(6.dp),
         color = if (darkMode) Color.Black else Color.White,
         tonalElevation = 1.dp,
@@ -1201,7 +1394,7 @@ private fun ReportScrollDelta(
 
 @Composable
 private fun PlainTextPreview(
-    title: String,
+    title: String? = null,
     content: String,
     onScrollDelta: (Int) -> Unit
 ) {
@@ -1253,11 +1446,13 @@ private fun PlainTextPreview(
                     ),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                if (title != null) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 SelectionContainer {
                     Text(
                         text = content.ifBlank { "No readable content found in this file." },
@@ -1468,7 +1663,7 @@ private fun PresentationSlideBitmapCard(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PresentationSlideViewer(
+internal fun PresentationSlideViewer(
     slideCount: Int,
     currentSlide: Int,
     renderSlideBitmap: suspend (Int, Int, Int) -> Bitmap?,
@@ -1485,6 +1680,7 @@ private fun PresentationSlideViewer(
     var indicatorVisible by rememberSaveable { mutableStateOf(true) }
     var indicatorToken by rememberSaveable { mutableIntStateOf(0) }
     var zoomResetToken by rememberSaveable { mutableIntStateOf(0) }
+    var activeSlideZoom by remember(pagerState.currentPage) { mutableStateOf(1f) }
 
     fun showIndicator() {
         indicatorVisible = true
@@ -1529,7 +1725,8 @@ private fun PresentationSlideViewer(
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
-            beyondViewportPageCount = 1
+            beyondViewportPageCount = 1,
+            userScrollEnabled = activeSlideZoom <= 1.01f
         ) { page ->
             Box(
                 modifier = Modifier
@@ -1540,6 +1737,9 @@ private fun PresentationSlideViewer(
                     slideIndex = page,
                     resetKey = zoomResetToken,
                     renderSlideBitmap = renderSlideBitmap,
+                    onZoomChange = { next ->
+                        if (page == pagerState.currentPage) activeSlideZoom = next
+                    },
                     modifier = Modifier
                         .fillMaxSize()
                         .clipToBounds()
@@ -1583,122 +1783,25 @@ private fun PresentationSlideViewer(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ZoomablePresentationSlide(
     slideIndex: Int,
     resetKey: Int,
     renderSlideBitmap: suspend (Int, Int, Int) -> Bitmap?,
+    onZoomChange: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var bitmap by remember(slideIndex) { mutableStateOf<Bitmap?>(null) }
-    var failed by remember(slideIndex) { mutableStateOf(false) }
-    var zoom by rememberSaveable(slideIndex) { mutableStateOf(1f) }
-    var panX by rememberSaveable(slideIndex) { mutableStateOf(0f) }
-    var panY by rememberSaveable(slideIndex) { mutableStateOf(0f) }
-    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
-
-    LaunchedEffect(slideIndex) {
-        bitmap = null
-        failed = false
-        bitmap = withContext(Dispatchers.IO) {
-            renderSlideBitmap(slideIndex, PRESENTATION_RENDER_WIDTH, PRESENTATION_RENDER_HEIGHT)
-        }
-        failed = bitmap == null
-    }
-
-    LaunchedEffect(slideIndex, resetKey) {
-        zoom = 1f
-        panX = 0f
-        panY = 0f
-    }
-
-    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        if (!zoomChange.isFinite() || !panChange.x.isFinite() || !panChange.y.isFinite()) {
-            return@rememberTransformableState
-        }
-        val targetZoom = (zoom * zoomChange).coerceIn(1f, 5f)
-        if (targetZoom <= 1.01f) {
-            zoom = 1f
-            panX = 0f
-            panY = 0f
-            return@rememberTransformableState
-        }
-
-        val halfMaxPanX = (viewportSize.width * (targetZoom - 1f)) / 2f
-        val halfMaxPanY = (viewportSize.height * (targetZoom - 1f)) / 2f
-        zoom = targetZoom
-        panX = (panX + panChange.x).coerceIn(-halfMaxPanX, halfMaxPanX)
-        panY = (panY + panChange.y).coerceIn(-halfMaxPanY, halfMaxPanY)
-    }
-
-    BoxWithConstraints(
-        modifier = modifier
-            .clipToBounds()
-            .onSizeChanged { size ->
-                viewportSize = size
-                val halfMaxPanX = (size.width * (zoom - 1f)) / 2f
-                val halfMaxPanY = (size.height * (zoom - 1f)) / 2f
-                panX = panX.coerceIn(-halfMaxPanX, halfMaxPanX)
-                panY = panY.coerceIn(-halfMaxPanY, halfMaxPanY)
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        val containerAspect = if (constraints.maxHeight > 0) {
-            constraints.maxWidth.toFloat() / constraints.maxHeight.toFloat()
-        } else {
-            16f / 9f
-        }
-        val rendered = bitmap
-        val slideAspect = if (rendered != null && !rendered.isRecycled && rendered.height > 0) {
-            (rendered.width.toFloat() / rendered.height.toFloat()).coerceIn(0.5f, 3f)
-        } else {
-            16f / 9f
-        }
-        val slideModifier = if (containerAspect > slideAspect) {
-            Modifier
-                .fillMaxHeight()
-                .aspectRatio(slideAspect)
-        } else {
-            Modifier
-                .fillMaxWidth()
-                .aspectRatio(slideAspect)
-        }
-        when {
-            rendered != null && !rendered.isRecycled -> {
-                Image(
-                    bitmap = rendered.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = slideModifier
-                        .graphicsLayer {
-                            scaleX = zoom
-                            scaleY = zoom
-                            translationX = panX
-                            translationY = panY
-                        }
-                        .transformable(
-                            state = transformState,
-                            canPan = { panChange ->
-                                zoom > 1.01f && abs(panChange.y) >= abs(panChange.x)
-                            }
-                        )
-                )
-            }
-
-            failed -> {
-                Text(
-                    text = "Unable to render slide ${slideIndex + 1}",
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium
-                )
-            }
-
-            else -> {
-                CircularProgressIndicator(color = Color.White)
-            }
-        }
-    }
+    ZoomableOfficePage(
+        pageIndex = slideIndex,
+        resetKey = resetKey,
+        renderPageBitmap = { renderSlideBitmap(it, PRESENTATION_RENDER_WIDTH, PRESENTATION_RENDER_HEIGHT) },
+        fallbackAspect = 16f / 9f,
+        contentDescription = null,
+        failureText = "Unable to render slide ${slideIndex + 1}",
+        panInAllDirections = true,
+        onZoomChange = onZoomChange,
+        modifier = modifier.testTag("pptx-zoom-slide-$slideIndex")
+    )
 }
 
 @Composable
@@ -2054,331 +2157,6 @@ private fun SpreadsheetPreview(
     }
 }
 
-@Composable
-private fun PdfViewer(
-    file: FileItem,
-    onScrollDelta: (Int) -> Unit
-) {
-    val context = LocalContext.current
-    val uriString = file.uriString
-    val pdfUri = remember(uriString) {
-        runCatching { Uri.parse(uriString) }.getOrNull()
-    }
-    val canLoadPdf = pdfUri != null && uriString.isNotBlank()
-    var loadError by remember(uriString) {
-        mutableStateOf(if (canLoadPdf) null else "This PDF file path is invalid.")
-    }
-    var isLoading by remember(uriString) { mutableStateOf(canLoadPdf) }
-    var pageCount by rememberSaveable(uriString) { mutableIntStateOf(0) }
-    var currentPage by rememberSaveable(uriString) { mutableIntStateOf(0) }
-    var pdfViewRef by remember(uriString) { mutableStateOf<PDFView?>(null) }
-    var controlsVisible by rememberSaveable(uriString) { mutableStateOf(true) }
-    var controlsToken by rememberSaveable(uriString) { mutableIntStateOf(0) }
-    var lastPdfScrollPosition by rememberSaveable(uriString) { mutableIntStateOf(0) }
-    var isDisposed by remember(uriString) { mutableStateOf(false) }
-    var pdfPassword by rememberSaveable(uriString) { mutableStateOf("") }
-    var passwordInput by rememberSaveable(uriString) { mutableStateOf("") }
-    var showPasswordDialog by rememberSaveable(uriString) { mutableStateOf(false) }
-    var passwordError by rememberSaveable(uriString) { mutableStateOf<String?>(null) }
-
-    fun showControls() {
-        controlsVisible = true
-        controlsToken += 1
-    }
-
-    fun reportPdfScroll(page: Int, positionOffset: Float) {
-        if (!positionOffset.isFinite()) return
-        val safePage = page.coerceAtLeast(0)
-        val safeOffset = positionOffset.coerceIn(0f, 1f)
-        val nextPosition = ((safePage.toLong() * PDF_SCROLL_POSITION_WEIGHT) +
-            (safeOffset * PDF_SCROLL_POSITION_WEIGHT).roundToInt())
-            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
-            .toInt()
-        val delta = nextPosition - lastPdfScrollPosition
-        if (delta != 0) {
-            onScrollDelta(delta)
-            lastPdfScrollPosition = nextPosition
-        }
-    }
-
-    DisposableEffect(uriString) {
-        isDisposed = false
-        onDispose {
-            isDisposed = true
-            runCatching { pdfViewRef?.recycle() }
-            pdfViewRef = null
-        }
-    }
-
-    LaunchedEffect(controlsVisible, controlsToken, pageCount) {
-        if (controlsVisible && pageCount > 0) {
-            kotlinx.coroutines.delay(3_000)
-            controlsVisible = false
-        }
-    }
-
-    fun loadPdf(pdfView: PDFView, password: String = pdfPassword) {
-        val uri = pdfUri ?: run {
-            isLoading = false
-            loadError = "This PDF file path is invalid."
-            return
-        }
-        val targetPage = currentPage.coerceAtLeast(0)
-        runCatching {
-            isLoading = true
-            loadError = null
-            pageCount = 0
-            currentPage = targetPage
-            val configurator = pdfView.fromUri(uri)
-                .defaultPage(targetPage)
-                .enableSwipe(true)
-                .swipeHorizontal(false)
-                .enableDoubletap(true)
-                .enableAnnotationRendering(true)
-                .enableAntialiasing(true)
-                .autoSpacing(false)
-                .pageFitPolicy(FitPolicy.WIDTH)
-                .spacing(2)
-                .onLoad { total ->
-                    if (isDisposed) return@onLoad
-                    showPasswordDialog = false
-                    passwordError = null
-                    val safeTotal = total.coerceAtLeast(0)
-                    isLoading = false
-                    pageCount = safeTotal
-                    currentPage = if (pageCount > 0) {
-                        targetPage.coerceIn(0, pageCount - 1)
-                    } else {
-                        0
-                    }
-                    lastPdfScrollPosition = currentPage * PDF_SCROLL_POSITION_WEIGHT
-                    showControls()
-                }
-                .onPageScroll { page, positionOffset ->
-                    if (!isDisposed) {
-                        reportPdfScroll(page, positionOffset)
-                    }
-                }
-                .onPageChange { page, total ->
-                    if (isDisposed) return@onPageChange
-                    currentPage = page.coerceAtLeast(0)
-                    pageCount = total.coerceAtLeast(0)
-                    loadError = null
-                    if (controlsVisible) {
-                        controlsToken += 1
-                    }
-                }
-                .onTap {
-                    showControls()
-                    false
-                }
-                .onError { throwable ->
-                    if (isDisposed) return@onError
-                    isLoading = false
-                    pageCount = 0
-                    if (isPdfPasswordError(throwable)) {
-                        passwordError = if (password.isBlank()) {
-                            "Password required."
-                        } else {
-                            "Incorrect password."
-                        }
-                        showPasswordDialog = true
-                        loadError = "Password required or incorrect password."
-                    } else {
-                        loadError = throwable.message ?: "Unable to render this PDF."
-                    }
-                }
-                .onPageError { _, throwable ->
-                    if (isDisposed) return@onPageError
-                    isLoading = false
-                    if (isPdfPasswordError(throwable)) {
-                        passwordError = if (password.isBlank()) {
-                            "Password required."
-                        } else {
-                            "Incorrect password."
-                        }
-                        showPasswordDialog = true
-                        loadError = "Password required or incorrect password."
-                    } else {
-                        loadError = throwable.message ?: "Unable to render this PDF page."
-                    }
-                }
-            if (password.isNotBlank()) {
-                configurator.password(password)
-            }
-            configurator.load()
-        }.onFailure { throwable ->
-            isLoading = false
-            if (isPdfPasswordError(throwable)) {
-                passwordError = if (password.isBlank()) {
-                    "Password required."
-                } else {
-                    "Incorrect password."
-                }
-                showPasswordDialog = true
-                loadError = "Password required or incorrect password."
-            } else {
-                loadError = throwable.message ?: "Unable to open this PDF file."
-            }
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-        if (canLoadPdf) {
-            AndroidView(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = VIEWER_HEADER_OVERLAY_TOP_PADDING),
-                factory = { viewContext ->
-                    PDFView(viewContext, null).apply {
-                        pdfViewRef = this
-                        tag = uriString
-                        setBackgroundColor(AndroidColor.BLACK)
-                        loadPdf(this)
-                    }
-                },
-                update = { pdfView ->
-                    pdfViewRef = pdfView
-                    if (pdfView.tag != uriString) {
-                        pdfView.tag = uriString
-                        runCatching {
-                            pdfView.recycle()
-                        }
-                        loadPdf(pdfView)
-                    }
-                }
-            )
-        }
-
-        if (loadError != null) {
-            EmptyState(
-                title = "Unable to render PDF",
-                body = loadError.orEmpty(),
-                modifier = Modifier.fillMaxSize(),
-                actionLabel = if (isPdfPasswordMessage(loadError)) "Enter password" else "Open with app",
-                onAction = {
-                    if (isPdfPasswordMessage(loadError)) {
-                        showPasswordDialog = true
-                    } else if (!openPdfExternally(context, file)) {
-                        Toast.makeText(
-                            context,
-                            "No app available to open this PDF.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
-            )
-        } else if (isLoading) {
-            Surface(
-                modifier = Modifier.align(Alignment.Center),
-                shape = RoundedCornerShape(20.dp),
-                color = allViePanelColor(alphaLight = 0.9f, alphaDark = 0.96f),
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                border = BorderStroke(1.dp, allVieOutlineColor(alphaLight = 0.16f, alphaDark = 0.28f)),
-                tonalElevation = 2.dp,
-                shadowElevation = 6.dp
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(22.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Text(
-                        text = "Rendering PDF...",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-        } else if (pageCount > 0) {
-            PdfPageSideBar(
-                currentPage = currentPage.coerceIn(0, pageCount - 1),
-                totalPages = pageCount,
-                isVisible = controlsVisible,
-                onSeekPage = { target ->
-                    val safe = target.coerceIn(0, pageCount - 1)
-                    if (safe != currentPage) {
-                        currentPage = safe
-                        runCatching { pdfViewRef?.jumpTo(safe, true) }
-                    }
-                },
-                onInteraction = { showControls() },
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 8.dp)
-            )
-        }
-
-        if (showPasswordDialog) {
-            AlertDialog(
-                onDismissRequest = { showPasswordDialog = false },
-                title = { Text("PDF password") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = passwordError ?: "Enter the password for this PDF.",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        OutlinedTextField(
-                            value = passwordInput,
-                            onValueChange = {
-                                passwordInput = it
-                                passwordError = null
-                            },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            label = { Text("Password") }
-                        )
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            val entered = passwordInput
-                            if (entered.isBlank()) {
-                                passwordError = "Password cannot be empty."
-                            } else {
-                                pdfPassword = entered
-                                showPasswordDialog = false
-                                pdfViewRef?.let { pdfView ->
-                                    runCatching { pdfView.recycle() }
-                                    loadPdf(pdfView, entered)
-                                }
-                            }
-                        }
-                    ) {
-                        Text("Open")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showPasswordDialog = false }) {
-                        Text("Cancel")
-                    }
-                }
-            )
-        }
-    }
-}
-
-private fun isPdfPasswordError(throwable: Throwable): Boolean {
-    return isPdfPasswordMessage(throwable.message)
-}
-
-private fun isPdfPasswordMessage(message: String?): Boolean {
-    val normalized = message.orEmpty()
-    return normalized.contains("password", ignoreCase = true) ||
-        normalized.contains("encrypted", ignoreCase = true)
-}
-
 private fun openPdfExternally(context: Context, file: FileItem): Boolean {
     val sourceUri = runCatching { Uri.parse(file.uriString) }.getOrNull() ?: return false
     val viewUri = when (sourceUri.scheme?.lowercase(Locale.ROOT)) {
@@ -2412,6 +2190,7 @@ private fun openPdfExternally(context: Context, file: FileItem): Boolean {
 }
 
 private fun detectOfficeKind(displayName: String, mimeType: String): OfficeKind {
+    if (spreadsheetFormat(displayName, mimeType) == SpreadsheetFormat.CSV) return OfficeKind.SPREADSHEET
     val extension = displayName.substringAfterLast('.', missingDelimiterValue = "").lowercase(Locale.ROOT)
     return when (extension) {
         "doc", "docx" -> OfficeKind.DOCUMENT

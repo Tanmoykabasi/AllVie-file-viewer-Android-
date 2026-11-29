@@ -40,6 +40,9 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks WHERE uri = :uri LIMIT 1")
     suspend fun findByUri(uri: String): BookmarkEntity?
 
+    @Query("SELECT uri FROM bookmarks")
+    suspend fun allUris(): List<String>
+
     @Query("SELECT bookmarkedAt FROM bookmarks WHERE uri = :uri LIMIT 1")
     suspend fun findTimestamp(uri: String): Long?
 
@@ -57,6 +60,9 @@ interface RecentDao {
 
     @Query("SELECT * FROM recent_files WHERE uri = :uri LIMIT 1")
     suspend fun findByUri(uri: String): RecentEntity?
+
+    @Query("SELECT uri FROM recent_files")
+    suspend fun allUris(): List<String>
 
     @Query("SELECT lastOpenedAt FROM recent_files WHERE uri = :uri LIMIT 1")
     suspend fun findTimestamp(uri: String): Long?

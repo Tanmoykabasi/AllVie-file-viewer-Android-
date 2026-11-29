@@ -1,30 +1,79 @@
 <div align="center">
-  <img src="app_icon.svg" alt="AllVie App Icon" width="128" height="128" />
-  <h1>AllVie v4.0</h1>
-  <p><strong>Universal Offline Android Document, PDF, Spreadsheet & PowerPoint Reader</strong></p>
+  <img src="app_icon.svg" alt="AllVie app icon" width="128" height="128" />
+  <h1>AllVie v4.1 📁</h1>
+  <p><strong>Offline Android reader for PDFs, documents, spreadsheets, and presentations</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Android-8.0%20(API%2026)%20--%2016%20(API%2036)-1E5EFF?style=for-the-badge&logo=android&logoColor=white" alt="Android 8.0 - 16" />
-    <img src="https://img.shields.io/badge/Version-4.0-16A34A?style=for-the-badge" alt="Version 4.0" />
-    <img src="https://img.shields.io/badge/Offline-100%25%20Local-EA580C?style=for-the-badge" alt="100% Offline" />
+    <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-1E5EFF?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="Minimum Android version: 8.0 (API 26)" />
+    <img src="https://img.shields.io/badge/Version-4.1-16A34A?style=for-the-badge" alt="Version 4.1" />
+    <img src="https://img.shields.io/badge/Offline-Local%20viewing-EA580C?style=for-the-badge" alt="Offline file viewing" />
   </p>
 </div>
 
 ---
 
-## Overview
+## ✨ What’s new in 4.1
 
-**AllVie v4.0** is a fast, zero-network document and office reader engineered for **Android 8.0 Oreo (API 26) through Android 16 (API 36)**.
+| Open a... | What’s new |
+| --- | --- |
+| **PDF** | Scroll continuously, pinch or double-tap to zoom, and drag the page handle to jump to a page. |
+| **Spreadsheet** (`.xls`, `.xlsx`, `.csv`) | Use the same read-only grid across all three formats, with fixed row and column headers, pinch zoom, search, and press-and-hold to copy a cell. |
+| **Word document** (`.docx`) | Tap a page to open it full screen and zoom up to 5×. Pages keep their original colors in dark mode. |
+| **PowerPoint** (`.ppt`, `.pptx`) | Slide layouts, charts, and tables stay closer to the original. `.pptx` slides can display common SVG images. |
+| **Text file** (`.txt`) | Read selectable text with tabs and line breaks preserved. Supports UTF‐8, UTF‐16 with a byte-order mark, and Windows‐1252. |
 
-### Key Features in v4.0
-- **Android 8.0 – Android 16 ("Android 8-All") Compatibility**:
-  - **Android 8.0–8.1 (API 26–27)**: Adaptive Launcher Icons (`mipmap-anydpi-v26`), Java 8 / D8 `--min-api 26` bytecode, v1 + v2 + v3 APK signing, Legacy External Storage + SAF picker, and native `Inflater` ZIP bridge.
-  - **Android 9–10 (API 28–29)**: `requestLegacyExternalStorage="true"` transition support, display cutout adaptation, and system dark mode sync.
-  - **Android 11–12L (API 30–32)**: Scoped Storage & `ACTION_SEND_MULTIPLE` multi-file batch share and delete.
-  - **Android 13–16 (API 33–36)**: Monochrome themed adaptive icon (`ic_launcher_monochrome`), zero-permission Storage Access Framework (`ACTION_OPEN_DOCUMENT`), and system `ACTION_VIEW` document opener.
-- **High-Fidelity PPTX Presentation Engine**:
-  - Interactive **List**, **Slide**, and fullscreen **Play** modes with auto-play timer, laser pointer, zoom/pan controls, thumbnail filmstrip, and progress scrubber.
-  - Full support for Master/Layout inheritance, theme color transforms (`lumMod`, `lumOff`, `tint`, `shade`), tables, charts, vector shapes, and connectors.
-- **Multi-File Batch Selection**:
-  - Select multiple files across **Files**, **Recents**, and **Bookmarks** for one-tap **Share** and **Delete**.
-- **Unified Stacked-Card File Badges**:
-  - Distinct card-style badges for `PDF`, `DOC`, `XLS`, `PPT`, `TXT`, `CSV`, and `XML`.
+- **Find files at a glance.** Color-coded badges work in light and dark mode. CSV shows up under **Files → Office** and shares the green badge used by Excel files.
+- **Make more room.** Turn on **Full screen** in Settings to hide Android’s system bars while keeping AllVie’s controls visible.
+
+## 🖼️ Screenshots
+
+| Files | Settings |
+| --- | --- |
+| ![Files screen showing color-coded CSV, TXT, and PPT badges](docs/screenshots/files.png) | ![Settings in dark theme showing theme choice and Full screen toggle](docs/screenshots/settings-dark.png) |
+
+<!-- More screenshots: save each image in docs/screenshots/ and uncomment this table when the files exist.
+
+| PDF | Spreadsheets | Word documents | PowerPoint |
+| --- | --- | --- | --- |
+| ![PDF viewer with page counter](docs/screenshots/pdf.png) | ![Spreadsheet grid with sheet tabs](docs/screenshots/spreadsheet.png) | ![Word document page viewer](docs/screenshots/docx.png) | ![PowerPoint slide viewer](docs/screenshots/pptx.png) |
+
+-->
+
+## 📦 Download
+
+[Browse AllVie releases on GitHub](https://github.com/Tanmoykabasi/AllVie-file-viewer-Android-/releases).
+
+## 🚀 Using AllVie
+
+### 📁 Browse and manage files
+
+- **Open and organize.** Browse **Files**, reopen documents from **Recents**, or keep frequently used files in **Bookmarks**. You can also open documents from another app with **Open with AllVie**. Recent files and bookmarks are stored on your device.
+- **Select multiple files.** Press and hold a file in **Files**, **Recents**, or **Bookmarks** to select several items. Share them as attachments or delete them after confirming.
+- **Choose your layout and theme.** Switch between a grid and a list from **Files**. In **Settings**, choose **System**, **Light**, or **Dark**. AllVie remembers both choices.
+
+### 👀 Viewer controls
+
+- **PDF:** Tap the page to bring back the page counter and draggable page handle.
+- **Spreadsheets:** Switch between named sheets in Excel workbooks. CSV opens as a single sheet. In `.xlsx`, use **Find** to search loaded rows or **Search entire sheet** to look beyond them.
+- **PowerPoint:** Browse slide thumbnails, tap one to open it, and swipe between slides. Tap **Play** to present full screen, then tap the left or right side to go back or forward.
+
+### ⚙️ Compatibility and file limits
+
+- **Legacy Word and encrypted PDFs:** Open `.doc` files in a compatible installed app. If AllVie can’t open an encrypted PDF, choose **Open with app**.
+- **Large plain-text files:** TXT previews show the first **512 KiB** and indicate when the rest is cut off.
+- **CSV files:** The viewer supports up to **512 KiB**, **240 rows**, **128 columns**, and **65,536 characters per cell**. Files beyond those limits show an error instead of a partial grid.
+
+## 🛠 Build from source
+
+AllVie is built with Kotlin and Jetpack Compose. Use Android Studio with JDK 17 or 21 and Android SDK Platform 35. From the repository root:
+
+```sh
+./gradlew :app:assembleDebug
+```
+
+On Windows, run `.\gradlew.bat :app:assembleDebug`. The debug APK is at `app/build/outputs/apk/debug/app-debug.apk`.
+
+To build the side-by-side QA copy (`com.allvie.app.qa`, label **AllVie QA**), run `:app:assembleQa` instead.
+
+---
+
+> Built with 💙 by [Tanmoy Kabasi](https://github.com/Tanmoykabasi) using Kotlin & Jetpack Compose.

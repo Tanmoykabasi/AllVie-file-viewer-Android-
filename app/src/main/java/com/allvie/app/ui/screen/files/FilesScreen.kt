@@ -1,11 +1,11 @@
 package com.allvie.app.ui.screen.files
 
+import android.os.Build
+import android.os.Environment
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -16,13 +16,13 @@ import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ViewAgenda
+import com.allvie.app.util.launchShare
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,10 +54,9 @@ import com.allvie.app.ui.components.DeleteFileDialog
 import com.allvie.app.ui.components.DeleteMultipleFilesDialog
 import com.allvie.app.ui.components.EmptyState
 import com.allvie.app.ui.components.FileCollection
+import com.allvie.app.ui.components.FileTabLayout
 import com.allvie.app.ui.components.RenameFileDialog
 import com.allvie.app.ui.components.SelectionActionBar
-import com.allvie.app.util.shareFile
-import com.allvie.app.util.shareFiles
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -204,12 +203,6 @@ class FilesViewModel @Inject constructor(
         }
     }
 
-    fun onFileOpened(file: FileItem) {
-        viewModelScope.launch {
-            historyRepository.addRecent(file)
-        }
-    }
-
     fun toggleBookmark(file: FileItem) {
         viewModelScope.launch {
             val added = historyRepository.toggleBookmark(file)
@@ -278,12 +271,8 @@ class FilesViewModel @Inject constructor(
         }
     }
 
-    fun onShareFailed(file: FileItem) {
-        message.value = "No app available to share ${file.displayName}."
-    }
-
-    fun onShareMultipleFailed() {
-        message.value = "No app available to share selected files."
+    fun onShareFailure(failure: Throwable) {
+        message.value = failure.message ?: "Unable to share the selected documents."
     }
 
     fun clearMessage() {
@@ -349,19 +338,20 @@ fun FilesScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
+    FileTabLayout(snackbarHostState = snackbarHostState) {
         if (!state.hasStorageAccess) {
+            val scopedStorageLimited = Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+                !Environment.isExternalStorageLegacy()
             EmptyState(
-                title = "Storage access required",
-                body = "Grant storage access once. AllVie will automatically scan your device for supported files every time you reopen the app.",
+                title = "Device discovery is unavailable",
+                body = if (scopedStorageLimited) {
+                    "Android 10 scoped storage does not allow broad scanning of non-media documents."
+                } else {
+                    "Allow storage access to discover supported documents on this device."
+                },
                 modifier = Modifier.fillMaxWidth(),
-                actionLabel = "Grant access",
-                onAction = onRequestStorageAccess
+                actionLabel = if (scopedStorageLimited) null else "Enable discovery access",
+                onAction = if (scopedStorageLimited) null else onRequestStorageAccess
             )
         } else {
 
@@ -434,12 +424,12 @@ fun FilesScreen(
                     onShareSelected = {
                         val selectedFiles = state.files.filter { it.uriString in selectedUris }
                         if (selectedFiles.isNotEmpty()) {
-                            if (!shareFiles(context, selectedFiles)) {
-                                viewModel.onShareMultipleFailed()
-                            } else {
-                                selectionMode = false
-                                selectedUris = emptySet()
-                            }
+                            launchShare(context, selectedFiles)
+                                .onFailure(viewModel::onShareFailure)
+                                .onSuccess {
+                                    selectionMode = false
+                                    selectedUris = emptySet()
+                                }
                         }
                     },
                     onDeleteSelected = {
@@ -513,23 +503,16 @@ fun FilesScreen(
                             selectedUris + file.uriString
                         }
                     },
-                    onOpen = { file ->
-                        viewModel.onFileOpened(file)
-                        onOpenFile(file)
-                    },
+                    onOpen = onOpenFile,
                     onToggleBookmark = viewModel::toggleBookmark,
                     onShare = { file ->
-                        if (!shareFile(context, file)) {
-                            viewModel.onShareFailed(file)
-                        }
+                        launchShare(context, listOf(file)).onFailure(viewModel::onShareFailure)
                     },
                     onRename = { file -> renameTarget = file },
                     onDelete = { file -> deleteTarget = file }
                 )
             }
         }
-
-        SnackbarHost(hostState = snackbarHostState)
     }
 
     renameTarget?.let { file ->

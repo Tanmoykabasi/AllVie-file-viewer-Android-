@@ -12,8 +12,10 @@ enum class FileCategory(
     companion object {
         private val textExtensions = setOf("txt")
         private val textMimeTypes = setOf("text/plain")
-        private val officeExtensions = setOf("doc", "docx", "xls", "xlsx", "ppt", "pptx")
+        private val officeExtensions = setOf("doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv")
         private val officeMimeTypes = setOf(
+            "text/csv",
+            "application/csv",
             "application/msword",
             "application/vnd.ms-excel",
             "application/vnd.ms-powerpoint",
@@ -47,6 +49,7 @@ enum class FileCategory(
             if (extension == "xml" || normalizedMime == "text/xml" || normalizedMime == "application/xml") {
                 return ALL
             }
+            if (extension == "csv" || normalizedMime == "text/csv" || normalizedMime == "application/csv") return OFFICE
             return fromStoredValue(categoryValue) ?: from(mimeType, displayName) ?: ALL
         }
     }
@@ -88,5 +91,6 @@ enum class ThemeMode {
 
 data class UserPreferences(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val layoutMode: LayoutMode = LayoutMode.GRID
+    val layoutMode: LayoutMode = LayoutMode.GRID,
+    val fullscreenEnabled: Boolean = false
 )

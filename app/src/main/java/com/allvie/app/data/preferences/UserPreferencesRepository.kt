@@ -2,6 +2,7 @@ package com.allvie.app.data.preferences
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -31,7 +32,8 @@ class UserPreferencesRepository @Inject constructor(
         .map { preferences ->
             UserPreferences(
                 themeMode = ThemeMode.fromStoredValue(preferences[THEME_MODE]),
-                layoutMode = LayoutMode.fromStoredValue(preferences[LAYOUT_MODE])
+                layoutMode = LayoutMode.fromStoredValue(preferences[LAYOUT_MODE]),
+                fullscreenEnabled = preferences[FULLSCREEN_ENABLED] ?: false
             )
         }
 
@@ -47,7 +49,14 @@ class UserPreferencesRepository @Inject constructor(
         }
     }
 
+    suspend fun setFullscreenEnabled(enabled: Boolean) {
+        dataStore.edit { preferences ->
+            preferences[FULLSCREEN_ENABLED] = enabled
+        }
+    }
+
     companion object {
+        private val FULLSCREEN_ENABLED = booleanPreferencesKey("fullscreen_enabled")
         private val THEME_MODE = stringPreferencesKey("theme_mode")
         private val LAYOUT_MODE = stringPreferencesKey("layout_mode")
     }

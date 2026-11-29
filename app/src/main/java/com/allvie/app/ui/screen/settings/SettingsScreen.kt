@@ -8,6 +8,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.testTag
+import androidx.compose.material3.Switch
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -32,7 +37,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class SettingsUiState(
-    val themeMode: ThemeMode = ThemeMode.SYSTEM
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val fullscreenEnabled: Boolean = false
 )
 
 @HiltViewModel
@@ -43,7 +49,8 @@ class SettingsViewModel @Inject constructor(
     val uiState = preferencesRepository.preferencesFlow
         .map { preferences ->
             SettingsUiState(
-                themeMode = preferences.themeMode
+                themeMode = preferences.themeMode,
+                fullscreenEnabled = preferences.fullscreenEnabled
             )
         }
         .stateIn(
@@ -51,6 +58,12 @@ class SettingsViewModel @Inject constructor(
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = SettingsUiState()
         )
+
+    fun setFullscreenEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setFullscreenEnabled(enabled)
+        }
+    }
 
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch {
@@ -103,6 +116,21 @@ fun SettingsScreen(
                     )
                 )
             }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("fullscreen-switch")
+                .toggleable(value = state.fullscreenEnabled, role = Role.Switch, onValueChange = viewModel::setFullscreenEnabled)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Full screen", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                Text("Hide status and navigation bars", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(checked = state.fullscreenEnabled, onCheckedChange = null)
         }
 
         Text(

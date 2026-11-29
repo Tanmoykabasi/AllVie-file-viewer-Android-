@@ -1,10 +1,10 @@
 package com.allvie.app.data.repository
 
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -26,7 +26,10 @@ import android.text.style.TypefaceSpan
 import android.util.LruCache
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import com.allvie.app.util.DocumentLimits
+import com.allvie.app.util.OfficeZipLimits
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -51,17 +54,13 @@ import org.apache.poi.xwpf.usermodel.XWPFTableCell
 class DocxRenderer @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    private val renderDir: File = File(context.cacheDir, "docx_render_cache").apply { mkdirs() }
+    private val renderDir: File = File(context.cacheDir, "docx_render_cache_v3").apply { mkdirs() }
     private val legacyHandoffKeys = Collections.synchronizedSet(mutableSetOf<String>())
 
+    // Values are shared with UI consumers. Eviction only releases the cache's reference;
+    // recycling here would invalidate bitmaps still displayed by Compose.
     private val bitmapCache = object : LruCache<String, Bitmap>(bitmapCacheKb()) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
-
-        override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
-            if (evicted && oldValue !== newValue && !oldValue.isRecycled) {
-                oldValue.recycle()
-            }
-        }
     }
 
     suspend fun readPageCount(
@@ -86,7 +85,7 @@ class DocxRenderer @Inject constructor(
         position: Int,
         targetWidth: Int = TARGET_WIDTH,
         targetHeight: Int = TARGET_HEIGHT,
-        darkMode: Boolean = isDarkModeEnabled()
+        darkMode: Boolean = false
     ): Bitmap? {
         if (!ensureDocxOrHandOff(uriString, displayName, mimeType)) return null
 
@@ -104,12 +103,10 @@ class DocxRenderer @Inject constructor(
                 return@withContext bitmap
             }
 
-            val rendered = runCatching {
-                val document = parseDocx(Uri.parse(uriString))
-                val pages = paginate(document, safeWidth, safeHeight)
-                val page = pages.getOrNull(safePosition) ?: return@withContext null
-                renderPage(page, safeWidth, safeHeight, darkMode)
-            }.getOrNull() ?: return@withContext null
+            val document = parseDocx(Uri.parse(uriString))
+            val pages = paginate(document, safeWidth, safeHeight)
+            val page = pages.getOrNull(safePosition) ?: return@withContext null
+            val rendered = renderPage(page, safeWidth, safeHeight, darkMode)
 
             runCatching { writeBitmapToDisk(sourceKey, safePosition, safeWidth, safeHeight, darkMode, rendered) }
             bitmapCache.put(key, rendered)
@@ -125,7 +122,7 @@ class DocxRenderer @Inject constructor(
         pageCount: Int,
         targetWidth: Int = TARGET_WIDTH,
         targetHeight: Int = TARGET_HEIGHT,
-        darkMode: Boolean = isDarkModeEnabled()
+        darkMode: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val first = (centerPosition - PRELOAD_RADIUS).coerceAtLeast(0)
         val last = (centerPosition + PRELOAD_RADIUS).coerceAtMost(pageCount - 1)
@@ -147,8 +144,14 @@ class DocxRenderer @Inject constructor(
         if (isLegacyDoc(displayName, mimeType)) {
             val key = sourceCacheKey(uriString, displayName, mimeType)
             if (legacyHandoffKeys.add(key)) {
-                withContext(Dispatchers.Main) {
-                    openLegacyDocExternal(Uri.parse(uriString), mimeType)
+                try {
+                    withContext(Dispatchers.Main) {
+                        openLegacyDocExternal(Uri.parse(uriString), mimeType)
+                    }
+                } catch (failure: Exception) {
+                    // Failed or cancelled handoffs must remain retryable.
+                    legacyHandoffKeys.remove(key)
+                    throw failure
                 }
             }
             return false
@@ -159,22 +162,30 @@ class DocxRenderer @Inject constructor(
     }
 
     private fun openLegacyDocExternal(uri: Uri, mimeType: String): Boolean {
-        Toast.makeText(context, LEGACY_DOC_MESSAGE, Toast.LENGTH_LONG).show()
+        try {
+            val intent = createLegacyDocIntent(uri, mimeType)
+            val externalComponent = findExternalViewer(intent)
+                ?: throw IllegalStateException("No external app is available to open legacy .doc files.")
+            intent.component = externalComponent
+            context.startActivity(intent)
+            Toast.makeText(context, LEGACY_DOC_MESSAGE, Toast.LENGTH_LONG).show()
+            return true
+        } catch (failure: Exception) {
+            val message = failure.message ?: "Unable to open this legacy .doc file in an external app."
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            throw IllegalStateException(message, failure)
+        }
+    }
 
+    private fun createLegacyDocIntent(uri: Uri, mimeType: String): Intent {
         val viewUri = shareableUri(uri)
-        val resolvedMimeType = mimeType.ifBlank { "application/msword" }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
+        val resolvedMimeType = mimeType.trim().lowercase(Locale.ROOT)
+            .takeIf { it == "application/msword" } ?: "application/msword"
+        return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(viewUri, resolvedMimeType)
+            clipData = ClipData.newUri(context.contentResolver, "Legacy Word document", viewUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-
-        val externalComponent = findExternalViewer(intent) ?: return false
-        intent.component = externalComponent
-
-        return runCatching {
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
     }
 
     @Suppress("DEPRECATION")
@@ -187,18 +198,46 @@ class DocxRenderer @Inject constructor(
     }
 
     private fun shareableUri(uri: Uri): Uri {
-        if (!uri.scheme.equals("file", ignoreCase = true)) return uri
-        val path = uri.path ?: return uri
-        val file = File(path)
-        if (!file.exists()) return uri
+        val viewUri = when {
+            uri.scheme.equals("content", ignoreCase = true) -> uri
+            uri.scheme.equals("file", ignoreCase = true) -> {
+                val path = uri.path ?: throw IllegalStateException("The legacy .doc file has no readable path.")
+                val file = File(path)
+                if (!file.isFile || !file.canRead()) {
+                    throw IllegalStateException("The legacy .doc file is missing or unreadable.")
+                }
+                try {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                } catch (failure: IllegalArgumentException) {
+                    throw IllegalStateException("The legacy .doc file cannot be shared securely.", failure)
+                }
+            }
+            else -> throw IllegalStateException("The legacy .doc file requires a readable content URI.")
+        }
+        try {
+            context.contentResolver.openInputStream(viewUri)?.use { }
+                ?: throw IllegalStateException("The legacy .doc file is unreadable.")
+        } catch (failure: Exception) {
+            throw IllegalStateException("The legacy .doc file is unreadable or access was denied.", failure)
+        }
+        return viewUri
+    }
 
-        return runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        }.getOrDefault(uri)
+    private fun validateOfficeArchive(uri: Uri, limits: OfficeZipLimits = OfficeZipLimits()): ByteArray {
+        val bytes = ByteArrayOutputStream().use { output ->
+            (openInputStream(uri) ?: throw IllegalStateException("Unable to open DOCX file.")).use { input ->
+                DocumentLimits.copy(input, output, DocumentLimits.MAX_DOCUMENT_BYTES)
+            }
+            output.toByteArray()
+        }
+        // Consume every entry with budgets, including ones not used by the renderer,
+        // before POI sees this snapshot. Reopening a provider would introduce a race.
+        DocumentLimits.readOfficeEntries(ByteArrayInputStream(bytes), limits, include = { true })
+        return bytes
     }
 
     private fun parseDocx(uri: Uri): ParsedDocx {
-        val input = openInputStream(uri) ?: throw IllegalStateException("Unable to open DOCX file.")
+        val input = ByteArrayInputStream(validateOfficeArchive(uri))
         var document: XWPFDocument? = null
 
         return try {
@@ -206,7 +245,10 @@ class DocxRenderer @Inject constructor(
             document = openedDocument
             val blocks = mutableListOf<DocxBlock>()
 
-            for (element in openedDocument.bodyElements.take(MAX_BLOCKS)) {
+            check(openedDocument.bodyElements.size <= MAX_BLOCKS) {
+                "DOCX exceeds the $MAX_BLOCKS body block limit."
+            }
+            for (element in openedDocument.bodyElements) {
                 when (element) {
                     is XWPFParagraph -> blocks += DocxBlock.Paragraph(parseParagraph(element))
                     is XWPFTable -> blocks += DocxBlock.Table(parseTable(element))
@@ -221,9 +263,10 @@ class DocxRenderer @Inject constructor(
     }
 
     private fun parseParagraph(paragraph: XWPFParagraph): DocxParagraph {
-        val runs = paragraph.runs
-            .take(MAX_RUNS_PER_PARAGRAPH)
-            .mapNotNull(::parseRun)
+        check(paragraph.runs.size <= MAX_RUNS_PER_PARAGRAPH) {
+            "DOCX paragraph exceeds the $MAX_RUNS_PER_PARAGRAPH run limit."
+        }
+        val runs = paragraph.runs.mapNotNull(::parseRun)
 
         return DocxParagraph(
             runs = runs,
@@ -232,10 +275,12 @@ class DocxRenderer @Inject constructor(
     }
 
     private fun parseRun(run: XWPFRun): DocxRun? {
-        val text = run.toString().take(MAX_RUN_TEXT)
-        val images = run.embeddedPictures
-            .take(MAX_IMAGES_PER_RUN)
-            .mapNotNull(::parsePicture)
+        val text = run.toString()
+        check(text.length <= MAX_RUN_TEXT) { "DOCX run exceeds the $MAX_RUN_TEXT character limit." }
+        check(run.embeddedPictures.size <= MAX_IMAGES_PER_RUN) {
+            "DOCX run exceeds the $MAX_IMAGES_PER_RUN image limit."
+        }
+        val images = run.embeddedPictures.mapNotNull(::parsePicture)
 
         if (text.isBlank() && images.isEmpty()) return null
 
@@ -253,33 +298,34 @@ class DocxRenderer @Inject constructor(
     }
 
     private fun parsePicture(picture: XWPFPicture): DocxImage? {
-        val data = runCatching { picture.pictureData?.data }.getOrNull() ?: return null
-        if (data.isEmpty() || data.size > MAX_IMAGE_BYTES) return null
+        val data = picture.pictureData?.data
+            ?: throw IllegalStateException("DOCX contains an unreadable embedded image.")
+        check(data.isNotEmpty()) { "DOCX contains an empty embedded image." }
+        check(data.size <= MAX_IMAGE_BYTES) { "DOCX image exceeds the $MAX_IMAGE_BYTES byte limit." }
 
-        val contentType = runCatching { picture.pictureData?.packagePart?.contentType }.getOrNull()
+        val contentType = picture.pictureData?.packagePart?.contentType
         return DocxImage(bytes = data, contentType = contentType)
     }
 
     private fun parseTable(table: XWPFTable): DocxTable {
-        val rows = table.rows
-            .take(MAX_TABLE_ROWS)
-            .map { row ->
-                DocxTableRow(
-                    cells = row.tableCells
-                        .take(MAX_TABLE_COLUMNS)
-                        .map(::parseTableCell)
-                )
+        check(table.rows.size <= MAX_TABLE_ROWS) { "DOCX table exceeds the $MAX_TABLE_ROWS row limit." }
+        val rows = table.rows.map { row ->
+            check(row.tableCells.size <= MAX_TABLE_COLUMNS) {
+                "DOCX table exceeds the $MAX_TABLE_COLUMNS column limit."
             }
-            .filter { it.cells.isNotEmpty() }
+            DocxTableRow(cells = row.tableCells.map(::parseTableCell))
+        }.filter { it.cells.isNotEmpty() }
 
         return DocxTable(rows)
     }
 
     private fun parseTableCell(cell: XWPFTableCell): DocxTableCell {
+        check(cell.paragraphs.size <= MAX_CELL_PARAGRAPHS) {
+            "DOCX table cell exceeds the $MAX_CELL_PARAGRAPHS paragraph limit."
+        }
+        check(cell.tables.isEmpty()) { "Nested DOCX tables are not supported by the native renderer." }
         return DocxTableCell(
-            paragraphs = cell.paragraphs
-                .take(MAX_CELL_PARAGRAPHS)
-                .map(::parseParagraph),
+            paragraphs = cell.paragraphs.map(::parseParagraph),
             fillColor = cell.color.toAndroidColorOrNull()
         )
     }
@@ -292,6 +338,7 @@ class DocxRenderer @Inject constructor(
         fun currentPage(): MutableDocxPage = pages.last()
 
         fun newPage() {
+            check(pages.size < MAX_PAGES) { "DOCX exceeds the supported limit of $MAX_PAGES pages." }
             pages += MutableDocxPage()
             cursorY = metrics.marginTop
         }
@@ -356,7 +403,6 @@ class DocxRenderer @Inject constructor(
 
         return pages
             .filter { it.items.isNotEmpty() }
-            .take(MAX_PAGES)
             .map { DocxPage(it.items) }
             .ifEmpty { listOf(DocxPage(emptyList())) }
     }
@@ -422,27 +468,62 @@ class DocxRenderer @Inject constructor(
 
         table.rows.forEach { row ->
             var rowHeight = metrics.minTableRowHeight
+            val layouts = mutableListOf<StaticLayout>()
             val cells = (0 until columnCount).map { index ->
                 val cell = row.cells.getOrNull(index) ?: DocxTableCell(emptyList(), null)
                 val text = buildCellText(cell)
                 val textWidth = (columnWidth - (metrics.cellPadding * 2)).roundToInt().coerceAtLeast(1)
                 val layout = buildStaticLayout(text, DocxTextAlignMode.START, textWidth)
+                layouts += layout
                 rowHeight = max(rowHeight, layout.height + (metrics.cellPadding * 2))
-                PageTableCell(text = text, fillColor = cell.fillColor, layoutWidth = textWidth)
+                PageTableCell(text = text, fillColor = cell.fillColor, layoutWidth = textWidth, endLine = layout.lineCount)
             }
 
+            // Keep ordinary rows intact. Oversized rows start on a fresh page and
+            // continue each cell independently, preserving the original layout's lines.
             if (currentY() + rowHeight > metrics.contentBottom && currentPage().items.isNotEmpty()) {
                 newPage()
             }
-
-            val y = currentY()
-            currentPage().items += PageItem.TableRow(
-                y = y,
-                cells = cells,
-                columnWidth = columnWidth,
-                rowHeight = min(rowHeight, metrics.contentHeight)
-            )
-            advance(min(rowHeight, metrics.contentHeight))
+            if (rowHeight <= metrics.contentHeight) {
+                currentPage().items += PageItem.TableRow(
+                    y = currentY(), cells = cells, columnWidth = columnWidth, rowHeight = rowHeight
+                )
+                advance(rowHeight)
+            } else {
+                val nextLines = IntArray(columnCount)
+                while (layouts.indices.any { nextLines[it] < layouts[it].lineCount }) {
+                    val available = metrics.contentBottom - currentY()
+                    val textHeight = available - (metrics.cellPadding * 2)
+                    var fragmentHeight = metrics.minTableRowHeight
+                    val fragments = cells.mapIndexed { index, cell ->
+                        val layout = layouts[index]
+                        val startLine = nextLines[index]
+                        var endLine = startLine
+                        while (endLine < layout.lineCount &&
+                            layout.getLineBottom(endLine) - layout.getLineTop(startLine) <= textHeight
+                        ) {
+                            endLine++
+                        }
+                        check(startLine == layout.lineCount || endLine > startLine) {
+                            "DOCX table overflow: a cell line is taller than the available page content."
+                        }
+                        if (endLine > startLine) {
+                            val height = layout.getLineBottom(endLine - 1) - layout.getLineTop(startLine)
+                            fragmentHeight = max(fragmentHeight, height + (metrics.cellPadding * 2))
+                        }
+                        nextLines[index] = endLine
+                        cell.copy(startLine = startLine, endLine = endLine)
+                    }
+                    check(fragmentHeight <= available) {
+                        "DOCX table overflow: the row cannot fit within the page content."
+                    }
+                    currentPage().items += PageItem.TableRow(
+                        y = currentY(), cells = fragments, columnWidth = columnWidth, rowHeight = fragmentHeight
+                    )
+                    advance(fragmentHeight)
+                    if (layouts.indices.any { nextLines[it] < layouts[it].lineCount }) newPage()
+                }
+            }
         }
     }
 
@@ -512,13 +593,22 @@ class DocxRenderer @Inject constructor(
             }
             canvas.drawRect(rect, borderPaint)
 
-            val text = recolorText(cell.text, darkMode)
-            val layout = buildStaticLayout(text, DocxTextAlignMode.START, cell.layoutWidth)
-            canvas.save()
-            canvas.clipRect(rect)
-            canvas.translate(left + metrics.cellPadding, item.y + metrics.cellPadding)
-            layout.draw(canvas)
-            canvas.restore()
+            if (cell.startLine < cell.endLine) {
+                val text = recolorText(cell.text, darkMode)
+                val layout = buildStaticLayout(text, DocxTextAlignMode.START, cell.layoutWidth)
+                val lineTop = layout.getLineTop(cell.startLine)
+                val sliceHeight = layout.getLineBottom(cell.endLine - 1) - lineTop
+                canvas.save()
+                canvas.clipRect(
+                    left + metrics.cellPadding,
+                    item.y + metrics.cellPadding,
+                    right - metrics.cellPadding,
+                    item.y + metrics.cellPadding + sliceHeight
+                )
+                canvas.translate(left + metrics.cellPadding, item.y + metrics.cellPadding - lineTop)
+                layout.draw(canvas)
+                canvas.restore()
+            }
         }
     }
 
@@ -635,11 +725,6 @@ class DocxRenderer @Inject constructor(
 
     private fun cacheKey(sourceKey: String, position: Int, width: Int, height: Int, darkMode: Boolean): String {
         return "$sourceKey:$position:$width:$height:$darkMode"
-    }
-
-    private fun isDarkModeEnabled(): Boolean {
-        val mask = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
     private fun isDocx(displayName: String, mimeType: String): Boolean {
@@ -793,7 +878,9 @@ private sealed class PageItem {
 private data class PageTableCell(
     val text: SpannableStringBuilder,
     val fillColor: Int?,
-    val layoutWidth: Int
+    val layoutWidth: Int,
+    val startLine: Int = 0,
+    val endLine: Int
 )
 
 private data class PageMetrics(

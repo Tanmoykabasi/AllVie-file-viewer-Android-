@@ -4,6 +4,13 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -42,7 +50,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import kotlinx.coroutines.flow.first
 import androidx.navigation.navArgument
+import com.allvie.app.ExternalImportState
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.TextButton
 import com.allvie.app.domain.model.FileItem
 import com.allvie.app.ui.screen.bookmarks.BookmarksScreen
 import com.allvie.app.ui.screen.files.FilesScreen
@@ -59,18 +72,21 @@ private enum class AppTab(val route: String, val title: String, val icon: ImageV
     SETTINGS("settings", "Settings", Icons.Rounded.Settings)
 }
 
-private object ViewerDestination {
+internal object ViewerDestination {
     const val baseRoute = "viewer"
-    const val route = "$baseRoute?uri={uri}&category={category}&name={name}&mime={mime}"
+    const val route = "$baseRoute?uri={uri}&category={category}&name={name}&mime={mime}&size={size}&modified={modified}&path={path}"
     val arguments = listOf(
         navArgument("uri") { type = NavType.StringType },
         navArgument("category") { type = NavType.StringType },
         navArgument("name") { type = NavType.StringType },
-        navArgument("mime") { type = NavType.StringType }
+        navArgument("mime") { type = NavType.StringType },
+        navArgument("size") { type = NavType.LongType; defaultValue = 0L },
+        navArgument("modified") { type = NavType.LongType; defaultValue = 0L },
+        navArgument("path") { type = NavType.StringType; defaultValue = "" }
     )
 
     fun createRoute(file: FileItem): String {
-        return "$baseRoute?uri=${Uri.encode(file.uriString)}&category=${file.category.name}&name=${Uri.encode(file.displayName)}&mime=${Uri.encode(file.mimeType)}"
+        return "$baseRoute?uri=${Uri.encode(file.uriString)}&category=${file.category.name}&name=${Uri.encode(file.displayName)}&mime=${Uri.encode(file.mimeType)}&size=${file.size}&modified=${file.lastModified}&path=${Uri.encode(file.pathLabel)}"
     }
 }
 
@@ -78,8 +94,11 @@ private object ViewerDestination {
 fun AllVieApp(
     hasStorageAccess: Boolean,
     onRequestStorageAccess: () -> Unit,
-    externalOpenFile: FileItem? = null,
-    onExternalOpenFileConsumed: () -> Unit = {}
+    importState: ExternalImportState = ExternalImportState.Idle,
+    onCancelImport: () -> Unit = {},
+    onImportConsumed: (Long) -> Unit = {},
+    onClearImportError: () -> Unit = {},
+    fullscreenEnabled: Boolean = false
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
@@ -88,16 +107,39 @@ fun AllVieApp(
     val isViewer = route.startsWith(ViewerDestination.baseRoute)
     val selectedTab = AppTab.entries.firstOrNull { route.startsWith(it.route) } ?: AppTab.FILES
 
-    LaunchedEffect(externalOpenFile?.uriString, externalOpenFile?.displayName, externalOpenFile?.mimeType) {
-        val targetFile = externalOpenFile ?: return@LaunchedEffect
-        if (targetFile.category.supportsInlinePreview) {
-            navController.navigate(ViewerDestination.createRoute(targetFile)) {
-                launchSingleTop = true
-            }
-        } else {
-            Toast.makeText(context, "This file type is not supported in AllVie.", Toast.LENGTH_SHORT).show()
-        }
-        onExternalOpenFileConsumed()
+    LaunchedEffect((importState as? ExternalImportState.Ready)?.requestId) {
+        val ready = importState as? ExternalImportState.Ready ?: return@LaunchedEffect
+        // A fast cold-start import can finish before NavHost installs its graph.
+        navController.currentBackStackEntryFlow.first()
+        navController.navigate(ViewerDestination.createRoute(ready.file))
+        onImportConsumed(ready.requestId)
+    }
+
+    when (val state = importState) {
+        is ExternalImportState.Importing -> AlertDialog(
+            onDismissRequest = onCancelImport,
+            title = {
+                FullscreenDialogEffect(MaterialTheme.colorScheme.background.luminance() < 0.5f)
+                Text("Opening document")
+            },
+            text = {
+                Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator()
+                    Text(if (state.bytesCopied > 0) "${state.bytesCopied / 1024} KiB copied" else "Reading document…")
+                }
+            },
+            confirmButton = { TextButton(onClick = onCancelImport) { Text("Cancel") } }
+        )
+        is ExternalImportState.Failed -> AlertDialog(
+            onDismissRequest = onClearImportError,
+            title = {
+                FullscreenDialogEffect(MaterialTheme.colorScheme.background.luminance() < 0.5f)
+                Text("Unable to open document")
+            },
+            text = { Text(state.message) },
+            confirmButton = { TextButton(onClick = onClearImportError) { Text("OK") } }
+        )
+        else -> Unit
     }
 
     Box(
@@ -105,7 +147,14 @@ fun AllVieApp(
             .fillMaxSize()
             .background(AppBackgroundBrush)
     ) {
+        val safeInsets = if (fullscreenEnabled) {
+            WindowInsets.displayCutout.union(WindowInsets.ime)
+        } else {
+            WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.ime)
+        }
         Scaffold(
+            modifier = Modifier.windowInsetsPadding(safeInsets),
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             containerColor = Color.Transparent,
             topBar = {
                 if (!isViewer) {
@@ -158,6 +207,7 @@ fun AllVieApp(
                         ) {
                             NavigationBar(
                                 modifier = Modifier.height(66.dp),
+                                windowInsets = WindowInsets(0, 0, 0, 0),
                                 containerColor = bottomPanelColor,
                                 tonalElevation = 0.dp
                             ) {
@@ -197,7 +247,7 @@ fun AllVieApp(
             NavHost(
                 navController = navController,
                 startDestination = AppTab.FILES.route,
-                modifier = Modifier.padding(padding)
+                modifier = Modifier.padding(padding).consumeWindowInsets(padding)
             ) {
                 composable(AppTab.FILES.route) {
                     FilesScreen(

@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -510,17 +511,19 @@ private fun FileCategoryBadge(file: FileItem) {
     val iconVector = remember(badgeType) {
         fileTypeCardIcon(badgeType)
     }
+    val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val badgeColor = Color(FileBadgeColors.colorArgb(badgeType, darkTheme))
     Box(
         modifier = Modifier
             .size(42.dp)
             .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+            .background(badgeColor.copy(alpha = 0.12f)),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = iconVector,
             contentDescription = badgeType,
-            tint = MaterialTheme.colorScheme.primary
+            tint = badgeColor
         )
     }
 }
@@ -605,11 +608,12 @@ private fun resolveFileBadgeType(file: FileItem): String {
         .lowercase(Locale.ROOT)
     val mime = file.mimeType.lowercase(Locale.ROOT)
     return when {
+        ext == "csv" -> "CSV"
         ext == "pdf" || mime == "application/pdf" || file.category == FileCategory.PDF -> "PDF"
         ext == "doc" || ext == "docx" || "wordprocessingml" in mime || "msword" in mime -> "DOC"
         ext == "xls" || ext == "xlsx" || "spreadsheetml" in mime || "ms-excel" in mime -> "XLS"
         ext == "ppt" || ext == "pptx" || "presentationml" in mime || "ms-powerpoint" in mime -> "PPT"
-        ext == "csv" || "csv" in mime -> "CSV"
+        "csv" in mime -> "CSV"
         ext == "xml" || "xml" in mime -> "XML"
         ext == "txt" || ext == "md" || ext == "log" || ext == "json" || file.category == FileCategory.TEXT -> "TXT"
         file.category == FileCategory.OFFICE -> "DOC"
@@ -687,7 +691,10 @@ fun RenameFileDialog(
     var name by rememberSaveable(initialName) { mutableStateOf(initialName) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Rename file") },
+        title = {
+            com.allvie.app.ui.FullscreenDialogEffect(MaterialTheme.colorScheme.background.luminance() < 0.5f)
+            Text("Rename file")
+        },
         text = {
             OutlinedTextField(
                 value = name,
@@ -718,7 +725,10 @@ fun DeleteFileDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Delete file") },
+        title = {
+            com.allvie.app.ui.FullscreenDialogEffect(MaterialTheme.colorScheme.background.luminance() < 0.5f)
+            Text("Delete file")
+        },
         text = { Text("Delete $fileName from device storage? This cannot be undone.") },
         confirmButton = {
             Button(onClick = onConfirm) {
@@ -741,7 +751,10 @@ fun DeleteMultipleFilesDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Delete $count files") },
+        title = {
+            com.allvie.app.ui.FullscreenDialogEffect(MaterialTheme.colorScheme.background.luminance() < 0.5f)
+            Text("Delete $count files")
+        },
         text = {
             Text(
                 if (count == 1) {

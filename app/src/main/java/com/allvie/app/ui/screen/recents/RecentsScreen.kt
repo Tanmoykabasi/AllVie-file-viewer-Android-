@@ -1,16 +1,11 @@
 package com.allvie.app.ui.screen.recents
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -20,7 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.testTag
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -34,6 +29,7 @@ import com.allvie.app.ui.components.CompactSearchBar
 import com.allvie.app.ui.components.DeleteFileDialog
 import com.allvie.app.ui.components.DeleteMultipleFilesDialog
 import com.allvie.app.ui.components.FileCollection
+import com.allvie.app.ui.components.FileTabLayout
 import com.allvie.app.ui.components.RenameFileDialog
 import com.allvie.app.ui.components.SelectionActionBar
 import com.allvie.app.util.shareFile
@@ -111,12 +107,6 @@ class RecentsViewModel @Inject constructor(
         searchQuery.value = value
     }
 
-    fun onFileOpened(file: FileItem) {
-        viewModelScope.launch {
-            historyRepository.addRecent(file)
-        }
-    }
-
     fun toggleBookmark(file: FileItem) {
         viewModelScope.launch {
             val added = historyRepository.toggleBookmark(file)
@@ -181,11 +171,11 @@ class RecentsViewModel @Inject constructor(
     }
 
     fun onShareFailed(file: FileItem) {
-        message.value = "No app available to share ${file.displayName}."
+        message.value = "Unable to share ${file.displayName}."
     }
 
     fun onShareMultipleFailed() {
-        message.value = "No app available to share selected files."
+        message.value = "Unable to share selected files."
     }
 
     fun clearMessage() {
@@ -219,13 +209,7 @@ fun RecentsScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-
+    FileTabLayout(snackbarHostState = snackbarHostState) {
         CompactSearchBar(
             query = state.searchQuery,
             placeholder = "Search files",
@@ -287,6 +271,7 @@ fun RecentsScreen(
                 files = state.files,
                 layoutMode = state.layoutMode,
                 emptyTitle = "Nothing opened yet",
+                modifier = Modifier.testTag("recents-collection"),
                 emptyBody = "Open a supported file from the Files tab and it will appear here.",
                 selectionMode = selectionMode,
                 selectedUris = selectedUris,
@@ -299,7 +284,6 @@ fun RecentsScreen(
                     }
                 },
                 onOpen = { file ->
-                    viewModel.onFileOpened(file)
                     onOpenFile(file)
                 },
                 onToggleBookmark = viewModel::toggleBookmark,
@@ -312,8 +296,6 @@ fun RecentsScreen(
                 onDelete = { file -> deleteTarget = file }
             )
         }
-
-        SnackbarHost(hostState = snackbarHostState)
     }
 
     renameTarget?.let { file ->

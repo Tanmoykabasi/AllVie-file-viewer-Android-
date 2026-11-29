@@ -14,27 +14,29 @@ android {
         applicationId = "com.allvie.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "4.0"
+        versionCode = 5
+        versionName = "4.1"
+        resValue("string", "app_name", "AllVie")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunnerArguments["clearPackageData"] = "false"
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
-    signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
-    }
+    testBuildType = "qa"
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
+        }
+        create("qa") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".qa"
+            versionNameSuffix = "-qa"
+            matchingFallbacks += "debug"
+            signingConfig = signingConfigs.getByName("debug")
+            resValue("string", "app_name", "AllVie QA")
         }
         release {
             isMinifyEnabled = true
@@ -99,7 +101,6 @@ dependencies {
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.hilt.android)
     implementation(libs.kotlinx.coroutines.android)
-    implementation(libs.pdfviewer)
     implementation(libs.poi.ooxml)
     implementation(libs.poi.ooxml.lite)
     implementation(libs.poi.scratchpad)
@@ -113,5 +114,7 @@ dependencies {
     androidTestImplementation(libs.androidx.ui.test.junit4)
     debugImplementation(libs.androidx.ui.test.manifest)
     debugImplementation(libs.androidx.ui.tooling)
+    add("qaImplementation", libs.androidx.ui.test.manifest)
+    add("qaImplementation", libs.androidx.ui.tooling)
 }
 

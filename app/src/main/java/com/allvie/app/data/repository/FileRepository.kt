@@ -18,16 +18,21 @@ import android.util.Xml
 import androidx.documentfile.provider.DocumentFile
 import com.allvie.app.domain.model.FileCategory
 import com.allvie.app.domain.model.FileItem
+import com.allvie.app.util.DocumentLimits
+import com.allvie.app.util.FileNames
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.SortedMap
 import java.util.TreeMap
-import java.util.zip.ZipInputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.min
@@ -70,7 +75,7 @@ class FileRepository @Inject constructor(
         var textColorHex: String? = null,
         var fillColorHex: String? = null
     )
-    private val supportedScanExtensions = setOf("pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx")
+    private val supportedScanExtensions = setOf("pdf", "txt", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx")
     private val supportedScanMimeTypes = listOf(
         "application/pdf",
         "text/plain",
@@ -78,12 +83,15 @@ class FileRepository @Inject constructor(
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/vnd.ms-excel",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "text/csv",
+        "application/csv",
         "application/vnd.ms-powerpoint",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     )
 
     suspend fun scanFiles(): List<FileItem> = withContext(Dispatchers.IO) {
-        val mediaStoreFiles = runCatching { scanFilesFromMediaStore() }
+        val identityByUri = mutableMapOf<String, String>()
+        val mediaStoreFiles = runCatching { scanFilesFromMediaStore(identityByUri) }
             .getOrElse { emptyList() }
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
             return@withContext mediaStoreFiles
@@ -96,7 +104,7 @@ class FileRepository @Inject constructor(
 
         val merged = LinkedHashMap<String, FileItem>()
         mediaStoreFiles.forEach { file ->
-            merged[fileIdentity(file)] = file
+            merged[identityByUri[file.uriString] ?: fileIdentity(file)] = file
         }
         legacyFiles.forEach { file ->
             val key = fileIdentity(file)
@@ -111,7 +119,7 @@ class FileRepository @Inject constructor(
         )
     }
 
-    private fun scanFilesFromMediaStore(): List<FileItem> {
+    private fun scanFilesFromMediaStore(identityByUri: MutableMap<String, String>): List<FileItem> {
         val filesUri = MediaStore.Files.getContentUri("external")
         val pathColumn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Files.FileColumns.RELATIVE_PATH
@@ -160,6 +168,9 @@ class FileRepository @Inject constructor(
                 val size = cursor.getLong(sizeIndex)
                 val modifiedSeconds = cursor.getLong(modifiedIndex)
                 val rawPath = if (pathIndex >= 0) cursor.getString(pathIndex) else null
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !rawPath.isNullOrBlank() && File(rawPath).isAbsolute) {
+                    identityByUri[uri.toString()] = FileNames.pathIdentity(rawPath)
+                }
 
                 results.add(
                     FileItem(
@@ -264,9 +275,9 @@ class FileRepository @Inject constructor(
     private fun fileIdentity(file: FileItem): String {
         val uri = Uri.parse(file.uriString)
         if (uri.scheme.equals("file", ignoreCase = true)) {
-            return uri.path.orEmpty().lowercase(Locale.ROOT)
+            uri.path?.takeIf { it.isNotBlank() }?.let { return FileNames.pathIdentity(it) }
         }
-        return "${file.displayName.lowercase(Locale.ROOT)}|${file.size}|${file.lastModified}"
+        return "uri:${uri.normalizeScheme()}"
     }
 
     private fun mimeTypeFromExtension(extension: String): String {
@@ -277,6 +288,7 @@ class FileRepository @Inject constructor(
             "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             "xls" -> "application/vnd.ms-excel"
             "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "csv" -> "text/csv"
             "ppt" -> "application/vnd.ms-powerpoint"
             "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             else -> "application/octet-stream"
@@ -285,11 +297,10 @@ class FileRepository @Inject constructor(
     suspend fun loadTextContent(uriString: String, maxBytes: Int = 512 * 1024): String = withContext(Dispatchers.IO) {
         val bytes = openInputStream(Uri.parse(uriString))?.use { input ->
             input.readPreviewBytes(maxBytes + 1)
-        } ?: return@withContext "Unable to read file."
+        } ?: throw IOException("Unable to read this text file.")
 
         val truncated = bytes.size > maxBytes
-        val safeBytes = bytes.copyOf(min(bytes.size, maxBytes))
-        val text = decodeTextBytes(safeBytes)
+        val text = decodeTextBytes(bytes, min(bytes.size, maxBytes), truncated)
         if (truncated) {
             "$text\n\n[Preview truncated at ${maxBytes / 1024} KB]"
         } else {
@@ -297,21 +308,32 @@ class FileRepository @Inject constructor(
         }
     }
 
-    private fun decodeTextBytes(bytes: ByteArray): String {
-        if (bytes.isEmpty()) return ""
-        return when {
-            bytes.size >= 3 &&
+    private fun decodeTextBytes(bytes: ByteArray, length: Int, truncated: Boolean): String {
+        val (declaredCharset, offset) = when {
+            length >= 3 &&
                 bytes[0] == 0xEF.toByte() &&
                 bytes[1] == 0xBB.toByte() &&
-                bytes[2] == 0xBF.toByte() -> bytes.copyOfRange(3, bytes.size).toString(Charsets.UTF_8)
-            bytes.size >= 2 &&
+                bytes[2] == 0xBF.toByte() -> Charsets.UTF_8 to 3
+            length >= 2 &&
                 bytes[0] == 0xFF.toByte() &&
-                bytes[1] == 0xFE.toByte() -> bytes.copyOfRange(2, bytes.size).toString(Charsets.UTF_16LE)
-            bytes.size >= 2 &&
+                bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE to 2
+            length >= 2 &&
                 bytes[0] == 0xFE.toByte() &&
-                bytes[1] == 0xFF.toByte() -> bytes.copyOfRange(2, bytes.size).toString(Charsets.UTF_16BE)
-            else -> bytes.toString(Charsets.UTF_8)
+                bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE to 2
+            else -> null to 0
         }
+        val decoder = (declaredCharset ?: Charsets.UTF_8).newDecoder()
+        if (declaredCharset != null) {
+            decoder.onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
+        }
+        val input = ByteBuffer.wrap(bytes, offset, length - offset)
+        val output = CharBuffer.allocate(input.remaining())
+        // A preview cutoff is not the end of the file: leave any partial character undecoded.
+        val result = decoder.decode(input, output, !truncated)
+        if (result.isError && declaredCharset == null) {
+            return String(bytes, offset, length - offset, Charset.forName("windows-1252"))
+        }
+        return String(output.array(), 0, output.position())
     }
 
     suspend fun loadOfficeContent(
@@ -397,10 +419,7 @@ class FileRepository @Inject constructor(
     }
     suspend fun renameFile(file: FileItem, requestedName: String): Result<FileItem> = withContext(Dispatchers.IO) {
         runCatching {
-            val cleanedName = requestedName.trim()
-            require(cleanedName.isNotBlank()) { "Name cannot be empty." }
-
-            val targetName = normalizeName(cleanedName, file.displayName)
+            val targetName = FileNames.renameName(requestedName, file.displayName)
             if (targetName == file.displayName) {
                 return@runCatching file
             }
@@ -412,9 +431,12 @@ class FileRepository @Inject constructor(
                     val sourceFile = File(sourcePath)
                     check(sourceFile.exists()) { "File is no longer available." }
 
-                    val parent = sourceFile.parentFile ?: throw IllegalStateException("Cannot rename this file.")
+                    val parent = sourceFile.parentFile
+                        ?: throw IllegalStateException("Cannot rename this file.")
                     val targetFile = File(parent, targetName)
-                    if (targetFile.absolutePath.equals(sourceFile.absolutePath, ignoreCase = true)) {
+                    // Canonical paths validate containment without changing the caller's URI spelling.
+                    require(targetFile.canonicalFile.parentFile == parent.canonicalFile) { "Name must not contain a path." }
+                    if (targetFile.absolutePath == sourceFile.absolutePath) {
                         return@runCatching file
                     }
                     check(!targetFile.exists()) { "A file with this name already exists." }
@@ -508,7 +530,6 @@ class FileRepository @Inject constructor(
     ): List<PresentationSlideData> {
         val slideXmlEntries = readZipEntries(
             uri = uri,
-            maxBytes = 4 * 1024 * 1024,
             maxEntries = (maxSlides * 2) + 4,
             include = { entryName ->
                 entryName == "ppt/presentation.xml" ||
@@ -750,41 +771,23 @@ class FileRepository @Inject constructor(
         if (referencedEntryNames.isEmpty()) return emptyMap()
 
         val persisted = mutableMapOf<String, String>()
-        val maxSourceImageBytes = (maxImageBytes * 4)
-            .coerceAtLeast(maxImageBytes)
-            .coerceAtMost(5 * 1024 * 1024)
-        openInputStream(uri)?.use { input ->
-            ZipInputStream(BufferedInputStream(input)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    val entryName = entry.name
-                    if (!entry.isDirectory &&
-                        !entryName.isNullOrBlank() &&
-                        referencedEntryNames.contains(entryName)
-                    ) {
-                        val declaredSize = entry.size
-                        if (declaredSize <= maxSourceImageBytes || declaredSize < 0) {
-                            val bytes = zip.readPreviewBytes(maxSourceImageBytes + 1)
-                            if (bytes.size <= maxSourceImageBytes) {
-                                val persistedUri = persistPresentationImage(
-                                    cacheDir = cacheDir,
-                                    slideIndex = persisted.size + 1,
-                                    imageIndex = 0,
-                                    bytes = bytes,
-                                    contentType = contentTypeFromEntryName(entryName),
-                                    maxOutputBytes = maxImageBytes
-                                )
-                                if (!persistedUri.isNullOrBlank()) {
-                                    persisted[entryName] = persistedUri
-                                }
-                            }
-                        }
-                    }
-                    zip.closeEntry()
-                }
+        val maxSourceImageBytes = (maxImageBytes.toLong() * 4)
+            .coerceAtLeast(maxImageBytes.toLong())
+            .coerceAtMost(5L * 1024 * 1024)
+        val mediaEntries = readZipEntries(uri, include = referencedEntryNames::contains)
+        mediaEntries.forEach { (entryName, bytes) ->
+            if (bytes.size <= maxSourceImageBytes) {
+                val persistedUri = persistPresentationImage(
+                    cacheDir = cacheDir,
+                    slideIndex = persisted.size + 1,
+                    imageIndex = 0,
+                    bytes = bytes,
+                    contentType = contentTypeFromEntryName(entryName),
+                    maxOutputBytes = maxImageBytes
+                )
+                if (!persistedUri.isNullOrBlank()) persisted[entryName] = persistedUri
             }
-        } ?: throw IllegalStateException("Unable to open file.")
-
+        }
         return persisted
     }
 
@@ -1439,7 +1442,6 @@ class FileRepository @Inject constructor(
     private fun readDocxPreview(uri: Uri, maxBytes: Int): String {
         val xmlEntries = readZipEntries(
             uri = uri,
-            maxBytes = maxBytes,
             include = { name ->
                 name == "word/document.xml" ||
                     name.startsWith("word/header") ||
@@ -1480,10 +1482,11 @@ class FileRepository @Inject constructor(
     }
 
     private fun readPptxPreview(uri: Uri, maxBytes: Int): String {
+        var slidesTruncated = false
         val slideEntries = readZipEntries(
             uri = uri,
-            maxBytes = maxBytes,
             maxEntries = 120,
+            onSelectedEntriesTruncated = { slidesTruncated = true },
             include = { name ->
                 name.startsWith("ppt/slides/slide") && name.endsWith(".xml")
             }
@@ -1509,49 +1512,51 @@ class FileRepository @Inject constructor(
             throw IllegalStateException("PPTX contains no readable text.")
         }
 
-        return truncatePreview(preview, maxBytes)
+        val boundedPreview = truncatePreview(preview, maxBytes)
+        return if (slidesTruncated) "$boundedPreview\n\n[Preview truncated at 120 slides.]" else boundedPreview
     }
 
     private fun readXlsxPreview(uri: Uri, maxBytes: Int): String {
+        require(maxBytes >= 0) { "Preview byte limit must not be negative." }
         val xlsxEntries = readZipEntries(
             uri = uri,
-            maxBytes = maxBytes,
             include = { name ->
                 name == "xl/sharedStrings.xml" ||
                     (name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml"))
             }
         )
-
         val sheetNames = xlsxEntries.keys
             .filter { it.startsWith("xl/worksheets/sheet") }
             .sortedBy { sheetOrder(it) }
-
         if (sheetNames.isEmpty()) {
             throw IllegalStateException("Unable to read XLSX sheets.")
         }
-
         val sharedStrings = xlsxEntries["xl/sharedStrings.xml"]?.let { parseSharedStrings(it) }.orEmpty()
-
-        val preview = buildString {
-            sheetNames.forEachIndexed { sheetIndex, sheetName ->
-                val rows = parseSheetRows(xlsxEntries.getValue(sheetName), sharedStrings)
-                    .take(120)
-                if (rows.isNotEmpty()) {
-                    append("Sheet ${sheetIndex + 1}\n")
-                    rows.forEach { row ->
-                        append(row)
-                        append('\n')
-                    }
-                    append('\n')
-                }
+        val notice = "[Preview truncated: row or output limit reached.]"
+        var remainingBytes = (maxBytes - notice.length - 2).coerceAtLeast(0)
+        var truncated = false
+        val preview = StringBuilder()
+        sheetNames.forEachIndexed { sheetIndex, sheetName ->
+            val heading = "Sheet ${sheetIndex + 1}\n"
+            val headingBytes = heading.toByteArray(Charsets.UTF_8).size
+            val rows = parseSheetRows(xlsxEntries.getValue(sheetName), sharedStrings,
+                maxRows = 120, maxBytes = (remainingBytes - headingBytes - 1).coerceAtLeast(0))
+            truncated = truncated || rows.truncated
+            if (rows.rows.isNotEmpty()) {
+                preview.append(heading)
+                rows.rows.forEach { row -> preview.append(row).append('\n') }
+                preview.append('\n')
+                remainingBytes -= headingBytes + rows.byteCount + 1
             }
-        }.trim()
-
+        }
+        if (truncated) {
+            if (preview.isNotEmpty()) preview.append('\n')
+            preview.append(notice.take(maxBytes))
+        }
         if (preview.isBlank()) {
             throw IllegalStateException("XLSX contains no readable rows.")
         }
-
-        return truncatePreview(preview, maxBytes)
+        return preview.toString().trimEnd('\n')
     }
 
     private fun readLegacyBinaryOfficePreview(uri: Uri, maxBytes: Int): String {
@@ -1586,34 +1591,13 @@ class FileRepository @Inject constructor(
 
     private fun readZipEntries(
         uri: Uri,
-        maxBytes: Int,
         maxEntries: Int = Int.MAX_VALUE,
+        onSelectedEntriesTruncated: () -> Unit = {},
         include: (String) -> Boolean
     ): Map<String, ByteArray> {
-        val result = mutableMapOf<String, ByteArray>()
-        val perEntryLimit = min(maxBytes, 512 * 1024)
-
-        openInputStream(uri)?.use { input ->
-            ZipInputStream(BufferedInputStream(input)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    val entryName = entry.name
-                    if (!entry.isDirectory &&
-                        !entryName.isNullOrBlank() &&
-                        include(entryName)
-                    ) {
-                        result[entryName] = zip.readPreviewBytes(perEntryLimit)
-                        if (result.size >= maxEntries) {
-                            zip.closeEntry()
-                            break
-                        }
-                    }
-                    zip.closeEntry()
-                }
-            }
-        } ?: throw IllegalStateException("Unable to open file.")
-
-        return result
+        val input = openInputStream(uri) ?: throw IllegalStateException("Unable to open file.")
+        return DocumentLimits.readOfficeEntries(input, maxSelectedEntries = maxEntries,
+            onSelectedEntriesTruncated = onSelectedEntriesTruncated, include = include)
     }
 
     private fun extractWordXmlText(xmlBytes: ByteArray): String {
@@ -1689,27 +1673,32 @@ class FileRepository @Inject constructor(
         val values = mutableListOf<String>()
         val current = StringBuilder()
         var insideSi = false
+        var insideText = false
         var event = parser.eventType
 
         while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
             when (event) {
                 org.xmlpull.v1.XmlPullParser.START_TAG -> {
-                    if (localName(parser.name) == "si") {
-                        insideSi = true
-                        current.clear()
+                    when (localName(parser.name)) {
+                        "si" -> {
+                            insideSi = true
+                            current.clear()
+                        }
+                        "t" -> insideText = insideSi
                     }
                 }
 
                 org.xmlpull.v1.XmlPullParser.TEXT -> {
-                    if (insideSi) {
-                        current.append(parser.text.orEmpty())
-                    }
+                    if (insideText) current.append(parser.text.orEmpty())
                 }
 
                 org.xmlpull.v1.XmlPullParser.END_TAG -> {
-                    if (localName(parser.name) == "si") {
-                        values.add(current.toString())
-                        insideSi = false
+                    when (localName(parser.name)) {
+                        "t" -> insideText = false
+                        "si" -> {
+                            values.add(current.toString())
+                            insideSi = false
+                        }
                     }
                 }
             }
@@ -1735,103 +1724,135 @@ class FileRepository @Inject constructor(
         return null
     }
 
-    private fun parseSheetRows(xmlBytes: ByteArray, sharedStrings: List<String>): List<String> {
+    private data class SheetRows(val rows: List<String>, val byteCount: Int, val truncated: Boolean)
+
+    private fun parseSheetRows(
+        xmlBytes: ByteArray,
+        sharedStrings: List<String>,
+        maxRows: Int,
+        maxBytes: Int
+    ): SheetRows {
         val parser = Xml.newPullParser()
         parser.setInput(ByteArrayInputStream(xmlBytes), null)
-
         val rows = mutableListOf<String>()
         var currentRow: SortedMap<Int, String> = TreeMap()
-        var cellRef: String? = null
+        var rowNumber = 0
+        var rowHasReference = false
+        var nextColumn = 0
+        var cellColumn = 0
         var cellType: String? = null
+        var insideRow = false
+        var insideCell = false
         var capture = false
+        var rowHasValue = false
+        var truncated = false
+        var outputBytes = 0
+        val openElements = ArrayDeque<String>()
+        var worksheetSeen = false
         val valueBuffer = StringBuilder()
-
         var event = parser.eventType
         while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
             when (event) {
                 org.xmlpull.v1.XmlPullParser.START_TAG -> {
+                    if (openElements.isEmpty()) {
+                        require(!worksheetSeen && localName(parser.name) == "worksheet") { "Invalid XLSX worksheet root." }
+                        worksheetSeen = true
+                    }
+                    openElements.addLast(parser.name)
                     when (localName(parser.name)) {
                         "row" -> {
+                            require(!insideRow) { "Invalid nested XLSX row." }
+                            val reference = parser.getAttributeValue(null, "r")
+                            rowHasReference = reference != null
+                            rowNumber = if (reference == null) rowNumber + 1 else {
+                                require(reference.matches(Regex("[1-9][0-9]{0,6}"))) { "Invalid XLSX row reference." }
+                                reference.toInt()
+                            }
+                            require(rowNumber in 1..SpreadsheetCoordinates.MAX_ROWS) { "XLSX row is outside workbook bounds." }
                             currentRow = TreeMap()
+                            nextColumn = 0
+                            rowHasValue = false
+                            insideRow = true
                         }
-
                         "c" -> {
-                            cellRef = parser.getAttributeValue(null, "r")
+                            require(insideRow && !insideCell) { "Invalid XLSX cell placement." }
+                            val reference = parser.getAttributeValue(null, "r")?.let(SpreadsheetCoordinates::reference)
+                            if (reference != null && !rowHasReference && nextColumn == 0) rowNumber = reference.row
+                            require(reference == null || reference.row == rowNumber) { "XLSX cell does not match its row." }
+                            cellColumn = reference?.column ?: nextColumn
+                            require(cellColumn in 0 until SpreadsheetCoordinates.MAX_COLUMNS && cellColumn >= nextColumn) {
+                                "XLSX cells must use valid increasing columns."
+                            }
+                            nextColumn = cellColumn + 1
                             cellType = parser.getAttributeValue(null, "t")
                             valueBuffer.clear()
+                            insideCell = true
+                            capture = false
                         }
-
-                        "v" -> {
+                        "v" -> if (insideCell) {
                             capture = true
                             valueBuffer.clear()
                         }
-
-                        "t" -> {
-                            if (cellType == "inlineStr") {
-                                capture = true
-                                valueBuffer.clear()
-                            }
-                        }
+                        "t" -> if (insideCell && cellType == "inlineStr") capture = true
                     }
                 }
-
                 org.xmlpull.v1.XmlPullParser.TEXT -> {
-                    if (capture) {
-                        valueBuffer.append(parser.text.orEmpty())
-                    }
+                    if (capture) valueBuffer.append(parser.text.orEmpty())
                 }
-
                 org.xmlpull.v1.XmlPullParser.END_TAG -> {
+                    require(openElements.lastOrNull() == parser.name) { "Mismatched XLSX closing element." }
+                    openElements.removeLast()
                     when (localName(parser.name)) {
-                        "v" -> capture = false
-                        "t" -> if (cellType == "inlineStr") capture = false
+                        "v", "t" -> capture = false
                         "c" -> {
-                            val rawValue = valueBuffer.toString().trim()
+                            val rawValue = valueBuffer.toString()
                             if (rawValue.isNotEmpty()) {
                                 val resolved = when (cellType) {
-                                    "s" -> rawValue.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: rawValue
-                                    "b" -> if (rawValue == "1") "TRUE" else "FALSE"
+                                    "s" -> {
+                                        val index = rawValue.trim().toIntOrNull()
+                                        require(index != null && index in sharedStrings.indices) { "Invalid XLSX shared string reference." }
+                                        sharedStrings[index]
+                                    }
+                                    "b" -> if (rawValue.trim() == "1") "TRUE" else "FALSE"
                                     else -> rawValue
                                 }
-                                val index = cellRef?.let(::cellColumnIndex) ?: currentRow.size
-                                currentRow[index] = resolved
-                            }
-                            valueBuffer.clear()
-                        }
-
-                        "row" -> {
-                            if (currentRow.isNotEmpty()) {
-                                val first = currentRow.firstKey()
-                                val last = currentRow.lastKey()
-                                val line = buildString {
-                                    for (idx in first..last) {
-                                        append(currentRow[idx].orEmpty())
-                                        if (idx < last) append('\t')
-                                    }
-                                }.trimEnd()
-                                if (line.isNotBlank()) {
-                                    rows.add(line)
+                                if (resolved.isNotEmpty()) {
+                                    rowHasValue = true
+                                    if (rows.size < maxRows && !truncated) currentRow[cellColumn] = resolved
                                 }
                             }
+                            valueBuffer.clear()
+                            insideCell = false
+                            capture = false
+                        }
+                        "row" -> {
+                            if (rowHasValue) {
+                                if (rows.size >= maxRows || truncated) {
+                                    truncated = true
+                                } else {
+                                    val line = SpreadsheetCoordinates.serializeRow(currentRow,
+                                        (maxBytes - outputBytes - 1).coerceAtLeast(0))
+                                    if (line == null || outputBytes >= maxBytes) {
+                                        truncated = true
+                                    } else {
+                                        rows.add(line)
+                                        outputBytes += line.toByteArray(Charsets.UTF_8).size + 1
+                                    }
+                                }
+                            }
+                            insideRow = false
+                            currentRow.clear()
                         }
                     }
                 }
             }
             event = parser.next()
         }
-
-        return rows
-    }
-
-    private fun cellColumnIndex(reference: String): Int {
-        val col = reference.takeWhile { it.isLetter() }.uppercase(Locale.ROOT)
-        if (col.isEmpty()) return 0
-
-        var value = 0
-        col.forEach { char ->
-            value = value * 26 + (char.code - 'A'.code + 1)
+        // Some pull-parser implementations reach EOF without rejecting unfinished elements.
+        require(worksheetSeen && openElements.isEmpty() && !insideRow && !insideCell) {
+            "XLSX worksheet XML is incomplete."
         }
-        return (value - 1).coerceAtLeast(0)
+        return SheetRows(rows, outputBytes, truncated)
     }
 
     private fun extractAsciiRuns(bytes: ByteArray, minRun: Int = 5): List<String> {
@@ -1999,15 +2020,6 @@ class FileRepository @Inject constructor(
         )
     }
 
-    private fun normalizeName(requestedName: String, originalName: String): String {
-        val originalExtension = originalName.substringAfterLast('.', missingDelimiterValue = "")
-        val requestedHasExtension = requestedName.contains('.')
-        return if (originalExtension.isNotBlank() && !requestedHasExtension) {
-            "$requestedName.$originalExtension"
-        } else {
-            requestedName
-        }
-    }
 }
 
 private fun InputStream.readPreviewBytes(limit: Int): ByteArray {
