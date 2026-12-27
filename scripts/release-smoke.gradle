@@ -7,7 +7,7 @@ gradle.afterProject { project ->
         project.android.sourceSets.androidTest.manifest.srcFile(new File(project.projectDir, 'src/releaseSmoke/AndroidManifest.xml'))
         // AGP sets targetPackage from the QA variant after merging the source manifest.
         // Patch only this invocation's generated test manifests before resource packaging.
-        project.tasks.named('processQaAndroidTestManifest').configure {
+        project.tasks.matching { it.name == 'processQaAndroidTestManifest' }.configureEach {
             inputs.property('releaseSmokeTargetPackage', 'com.allvie.app')
             doLast { task ->
                 int manifests = 0
