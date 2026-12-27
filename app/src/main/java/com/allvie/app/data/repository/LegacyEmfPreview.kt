@@ -416,7 +416,12 @@ internal object LegacyEmfPreview {
             paint.style = Paint.Style.FILL
             paint.color = state.textColor
             paint.textSize = (state.font.height * Math.hypot(map.t.c, map.t.d)).toFloat().coerceIn(1f, 512f)
-            val fontStyle = (if (state.font.bold) Typeface.BOLD else 0) or (if (state.font.italic) Typeface.ITALIC else 0)
+            val fontStyle = when {
+                state.font.bold && state.font.italic -> Typeface.BOLD_ITALIC
+                state.font.bold -> Typeface.BOLD
+                state.font.italic -> Typeface.ITALIC
+                else -> Typeface.NORMAL
+            }
             paint.typeface = Typeface.defaultFromStyle(fontStyle)
             val measured = paint.measureText(label)
             x -= when (state.textAlign and 6) { 6 -> measured / 2; 2 -> measured; else -> 0f }

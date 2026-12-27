@@ -223,7 +223,13 @@ internal object LegacyWmfPreview {
             paint.style = Paint.Style.FILL
             paint.color = textColor
             paint.textSize = font.size
-            paint.typeface = Typeface.create(Typeface.SANS_SERIF, (if (font.bold) Typeface.BOLD else 0) or (if (font.italic) Typeface.ITALIC else 0))
+            val fontStyle = when {
+                font.bold && font.italic -> Typeface.BOLD_ITALIC
+                font.bold -> Typeface.BOLD
+                font.italic -> Typeface.ITALIC
+                else -> Typeface.NORMAL
+            }
+            paint.typeface = Typeface.create(Typeface.SANS_SERIF, fontStyle)
             paint.textAlign = when (textAlign and 6) {
                 6 -> Paint.Align.CENTER
                 2 -> Paint.Align.RIGHT

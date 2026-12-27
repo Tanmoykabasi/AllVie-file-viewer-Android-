@@ -692,7 +692,7 @@ class FileRepository @Inject constructor(
         }
 
         // A removable or unmounted volume hides its files; that is temporary, not a deletion.
-        val volumeMounted = runCatching {
+        val volumeMounted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) runCatching {
             val storageManager = context.getSystemService(android.os.storage.StorageManager::class.java)
             val volumes = storageManager?.storageVolumes.orEmpty()
             val matching = volumes.filter { volume ->
@@ -701,7 +701,9 @@ class FileRepository @Inject constructor(
                 path == dirPath || path.startsWith(dirPath + File.separator)
             }
             matching.isEmpty() || matching.any { it.state == Environment.MEDIA_MOUNTED }
-        }.getOrDefault(true)
+        }.getOrDefault(true) else runCatching {
+            Environment.getExternalStorageState(file) == Environment.MEDIA_MOUNTED
+        }.getOrDefault(false)
         if (!volumeMounted) return false
 
         // Shared storage may hide files while the app lacks storage permission. That is
