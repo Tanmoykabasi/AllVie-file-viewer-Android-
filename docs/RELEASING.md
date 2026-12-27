@@ -31,14 +31,14 @@
 7. Build the separate release smoke-test APK:
 
    ```powershell
-   .\gradlew.bat -I scripts/release-smoke.gradle :app:assembleQaAndroidTest
-   adb install -r app/build/outputs/apk/androidTest/qa/app-qa-androidTest.apk
+   .\gradlew.bat :release-smoke:assembleDebug
+   adb install -t -r release-smoke/build/outputs/apk/debug/release-smoke-debug.apk
    adb shell am instrument -w -r -e class com.allvie.app.release.ReleaseArtifactSmokeTest com.allvie.app.release.test/androidx.test.runner.AndroidJUnitRunner
    ```
 
-   The helper script changes only the test source set and test manifest for that invocation. The test targets the installed `com.allvie.app` release and uses Android APIs rather than references to app classes that R8 can rename. It checks the version, opens synthetic TXT/PDF/XLSX/DOCX documents, and exercises visible Recents reopening. Temporary documents are confined to a unique cache directory and removed afterward. Reopen AllVie after the test so startup validation can prune the removed test references.
+   The independent `release-smoke` module includes its own runner dependencies, which an `androidTest` variant can omit in favor of classes R8 renamed in the target app. Its manifest targets the installed `com.allvie.app` release. It uses Android APIs rather than references to app classes, checks the version, opens synthetic TXT/PDF/XLSX/DOCX documents, and exercises visible Recents reopening. Temporary documents are confined to a unique cache directory and removed afterward. Reopen AllVie after the test so startup validation can prune the removed test references.
 
 8. Remove temporary test packages, leave the regular app installed, and generate the release APK's SHA-256 checksum.
 9. Push the release commit, create the matching version tag, and publish the GitHub release with the signed APK and checksum file. Never upload keystores, passwords, `local.properties`, or device-specific caches.
 
-The normal `assembleQaAndroidTest` command continues to build the full QA test suite without the release-smoke helper script.
+The normal `assembleQaAndroidTest` command continues to build the full QA test suite. The release-smoke module is built only when explicitly requested.

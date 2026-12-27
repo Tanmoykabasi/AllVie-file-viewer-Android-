@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "AllVie"
 include(":app")
+include(":release-smoke")
