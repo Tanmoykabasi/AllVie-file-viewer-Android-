@@ -5,5 +5,22 @@ gradle.afterProject { project ->
         project.android.defaultConfig.testApplicationId = 'com.allvie.app.release.test'
         project.android.sourceSets.androidTest.java.setSrcDirs([new File(project.projectDir, 'src/releaseSmoke/java')])
         project.android.sourceSets.androidTest.manifest.srcFile(new File(project.projectDir, 'src/releaseSmoke/AndroidManifest.xml'))
+        // AGP sets targetPackage from the QA variant after merging the source manifest.
+        // Patch only this invocation's generated test manifests before resource packaging.
+        project.tasks.named('processQaAndroidTestManifest').configure {
+            inputs.property('releaseSmokeTargetPackage', 'com.allvie.app')
+            doLast { task ->
+                int manifests = 0
+                task.outputs.files.asFileTree.matching { include '**/AndroidManifest.xml' }.files.each { manifest ->
+                    String xml = manifest.getText('UTF-8')
+                    if (xml.contains('android:targetPackage=')) {
+                        xml = xml.replaceAll('android:targetPackage="[^"]+"', 'android:targetPackage="com.allvie.app"')
+                        manifest.setText(xml, 'UTF-8')
+                        manifests++
+                    }
+                }
+                if (manifests == 0) throw new GradleException('Release smoke test manifest was not found')
+            }
+        }
     }
 }
