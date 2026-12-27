@@ -63,6 +63,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -81,6 +82,13 @@ internal fun NativePdfViewer(
     val context = LocalContext.current
     var renderer by remember(file.uriString) { mutableStateOf<PdfPageRenderer?>(null) }
     var error by remember(file.uriString) { mutableStateOf<String?>(null) }
+    var identity by remember(context, file.uriString) { mutableStateOf<PdfIdentity?>(null) }
+    LaunchedEffect(context, file.uriString) {
+        identity = withContext(Dispatchers.IO) { resolvePdfIdentity(context, file.uriString) }
+    }
+    val positionStore = remember(context, identity) {
+        identity?.let { resolved -> PdfPositionStore(context, resolved.tokens) }
+    }
     LaunchedEffect(file.uriString) {
         var owned: PdfPageRenderer? = null
         try {
@@ -93,8 +101,8 @@ internal fun NativePdfViewer(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = if (failure is SecurityException) {
-                "This PDF is encrypted or its read permission is unavailable. Open it with a compatible app."
+            error = if (failure is SecurityException || failure is java.io.FileNotFoundException) {
+                com.allvie.app.data.repository.ExternalFileImporter.SELECTED_FILE_NOT_FOUND
             } else failure.message ?: "Unable to open this PDF."
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { owned?.close() }
@@ -116,7 +124,8 @@ internal fun NativePdfViewer(
             renderPage = { index, width -> active.renderPage(index, width) },
             onScrollDelta = onScrollDelta,
             onOpened = onOpened,
-            onOpenExternally = onOpenExternally
+            onOpenExternally = onOpenExternally,
+            positionStore = positionStore
         )
     }
 }
@@ -128,7 +137,8 @@ internal fun PdfDocumentReader(
     renderPage: suspend (Int, Int) -> Bitmap,
     onScrollDelta: (Int) -> Unit,
     onOpened: () -> Unit,
-    onOpenExternally: () -> Unit
+    onOpenExternally: () -> Unit,
+    positionStore: PdfPositionStore? = null
 ) {
     if (pageSizes.isEmpty()) return
     val listState = rememberSaveable(documentKey, saver = LazyListState.Saver) { LazyListState() }
@@ -169,6 +179,34 @@ internal fun PdfDocumentReader(
                 listState.scrollToItem(target.coerceIn(0, pageSizes.lastIndex))
             }
         } finally { seeks.close() }
+    }
+    val positionRestored = remember(listState, documentKey) { mutableStateOf(false) }
+    LaunchedEffect(listState, pageSizes.size, positionStore) {
+        if (positionStore == null) return@LaunchedEffect
+        val saved = withContext(Dispatchers.IO) { positionStore.read(pageSizes.size) }
+        val atStart = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        if (atStart && (saved.pageIndex != 0 || saved.offset != 0)) {
+            listState.scrollToItem(saved.pageIndex.coerceIn(0, pageSizes.lastIndex), saved.offset)
+        }
+        positionRestored.value = true
+    }
+    LaunchedEffect(listState, positionStore) {
+        if (positionStore == null) return@LaunchedEffect
+        try {
+            snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                .distinctUntilChanged()
+                .collectLatest { (index, offset) ->
+                    if (!positionRestored.value) return@collectLatest
+                    delay(250)
+                    withContext(Dispatchers.IO) { positionStore.write(index, offset) }
+                }
+        } finally {
+            if (positionRestored.value) {
+                val index = listState.firstVisibleItemIndex
+                val offset = listState.firstVisibleItemScrollOffset
+                withContext(NonCancellable + Dispatchers.IO) { positionStore.write(index, offset) }
+            }
+        }
     }
     LaunchedEffect(listState) {
         var lastIndex = listState.firstVisibleItemIndex

@@ -102,7 +102,9 @@ internal fun NativeWorkbookViewer(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = failure.message ?: "Unable to read this workbook. Try opening it in another app."
+            error = if (isMissingOrUnreadable(failure)) {
+                com.allvie.app.data.repository.ExternalFileImporter.SELECTED_FILE_NOT_FOUND
+            } else failure.message ?: "Unable to read this workbook. Try opening it in another app."
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { owned?.close?.invoke() }
         }
@@ -136,6 +138,13 @@ internal fun NativeWorkbookViewer(
         }
     }
 }
+
+private fun isMissingOrUnreadable(failure: Exception): Boolean =
+    failure is SecurityException || failure is java.io.FileNotFoundException ||
+        failure.message?.contains("No such file", ignoreCase = true) == true ||
+        failure.message?.contains("Unable to read this", ignoreCase = true) == true ||
+        failure.message?.contains("Cannot read", ignoreCase = true) == true ||
+        failure.message?.contains("Unsupported", ignoreCase = true) == true
 
 internal fun openSpreadsheetExternally(context: Context, file: FileItem): Boolean {
     val source = runCatching { Uri.parse(file.uriString) }.getOrNull() ?: return false

@@ -23,12 +23,6 @@ data class BookmarkEntity(
 @Entity(tableName = "recent_files")
 data class RecentEntity(
     @PrimaryKey val uri: String,
-    val displayName: String,
-    val mimeType: String,
-    val category: String,
-    val size: Long,
-    val lastModified: Long,
-    val pathLabel: String,
     val lastOpenedAt: Long
 )
 
@@ -57,6 +51,9 @@ interface BookmarkDao {
 interface RecentDao {
     @Query("SELECT * FROM recent_files ORDER BY lastOpenedAt DESC")
     fun observeAll(): Flow<List<RecentEntity>>
+
+    @Query("SELECT * FROM recent_files")
+    suspend fun all(): List<RecentEntity>
 
     @Query("SELECT * FROM recent_files WHERE uri = :uri LIMIT 1")
     suspend fun findByUri(uri: String): RecentEntity?

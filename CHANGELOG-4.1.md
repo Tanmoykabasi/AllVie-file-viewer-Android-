@@ -7,9 +7,9 @@
 - Added file badge colors for light and dark mode: PDF is red, PPT/PPTX orange, DOC/DOCX blue, TXT gray, and XLS/XLSX/CSV green.
 
 ## Opening and managing files
-- Files opened from another app now import in the background with size limits, cancellation, and cleanup. Fixed a startup crash when an external file opened before navigation was ready.
+- Files opened from another app use their original URI directly, with no copy left in app storage. Fixed a startup crash when an external file opened before navigation was ready.
 - Recents records files after they open successfully. Renaming keeps a file in its original folder and preserves its Recents and Bookmarks entries.
-- Sharing sends actual file attachments. Confirmed deletion removes the selected file or AllVie’s imported copy, not just its list entry.
+- Sharing sends actual file attachments. Confirmed deletion removes the selected file, not just its list entry. Reopening an unavailable file from Recents shows **Selected file not found.**
 
 ## Word and Office previews
 - Fixed dark-mode color inversion in `.docx` previews. Pages stay white, and text, tables, and images retain their original colors while the app interface follows the selected theme.

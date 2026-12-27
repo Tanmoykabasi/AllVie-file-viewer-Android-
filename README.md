@@ -1,16 +1,24 @@
 <div align="center">
   <img src="app_icon.svg" alt="AllVie app icon" width="128" height="128" />
-  <h1>AllVie v4.1 📁</h1>
+  <h1>AllVie v4.2 📁</h1>
   <p><strong>Android reader for PDFs, documents, spreadsheets, and presentations</strong></p>
   <p>
     <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-1E5EFF?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="Minimum Android version: 8.0 (API 26)" />
-    <img src="https://img.shields.io/badge/Version-4.1-16A34A?style=for-the-badge" alt="Version 4.1" />
+    <img src="https://img.shields.io/badge/Version-4.2-16A34A?style=for-the-badge" alt="Version 4.2" />
   </p>
 </div>
 
 ---
 
-## ✨ What’s new in 4.1
+## ✨ What’s new in 4.2
+
+- **Live Recents updates.** Newly opened documents appear in Recents and reopened files move to the top. Leaving the viewer no longer cancels a pending history save; file checks run in the background.
+- **Open the original file.** External documents retain their original URI. Verified file identities avoid duplicate Recents entries when opening the same document through different routes. Confirmed missing files are removed from Recents; temporary access failures preserve the reference.
+- **Resume PDFs.** PDF reading positions are saved per document and shared across verified file aliases.
+
+See the [v4.2 changelog](CHANGELOG-4.2.md) for release details.
+
+### Included viewer features
 
 | Open a... | What’s new |
 | --- | --- |
@@ -39,13 +47,13 @@
 
 ## 📦 Download
 
-[Browse AllVie releases on GitHub](https://github.com/Tanmoykabasi/AllVie-file-viewer-Android-/releases).
+[Download AllVie v4.2](https://github.com/Tanmoykabasi/AllVie-file-viewer-Android-/releases/tag/v4.2).
 
 ## 🚀 Using AllVie
 
 ### 📁 Browse and manage files
 
-- **Open and organize.** Browse **Files**, reopen documents from **Recents**, or keep frequently used files in **Bookmarks**. You can also open documents from another app with **Open with AllVie**. Recent files and bookmarks are stored on your device.
+- **Open and organize.** Browse **Files**, reopen documents from **Recents**, or keep frequently used files in **Bookmarks**. You can also open documents from another app with **Open with AllVie**; AllVie reads the original file directly and keeps its URI. Recent files and bookmarks are stored on your device. If a file from Recents has been moved, deleted, or is no longer accessible, AllVie shows **Selected file not found.**
 - **Select multiple files.** Press and hold a file in **Files**, **Recents**, or **Bookmarks** to select several items. Share them as attachments or delete them after confirming.
 - **Choose your layout and theme.** Switch between a grid and a list from **Files**. In **Settings**, choose **System**, **Light**, or **Dark**. AllVie remembers both choices.
 
@@ -72,6 +80,8 @@ AllVie is built with Kotlin and Jetpack Compose. Use Android Studio with JDK 17 
 On Windows, run `.\gradlew.bat :app:assembleDebug`. The debug APK is at `app/build/outputs/apk/debug/app-debug.apk`.
 
 To build the side-by-side QA copy (`com.allvie.app.qa`, label **AllVie QA**), run `:app:assembleQa` instead.
+
+For an optimized, signed release APK and the installed-release smoke check, follow [Releasing AllVie](docs/RELEASING.md). Keep the existing signing key to preserve upgrade compatibility.
 
 ---
 

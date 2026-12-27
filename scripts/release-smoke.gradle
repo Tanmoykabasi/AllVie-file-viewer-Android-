@@ -1,0 +1,9 @@
+// Build a test APK that exercises the installed, signed release through Android APIs only.
+// Usage: ./gradlew -I scripts/release-smoke.gradle :app:assembleQaAndroidTest
+gradle.afterProject { project ->
+    if (project.path == ':app') {
+        project.android.defaultConfig.testApplicationId = 'com.allvie.app.release.test'
+        project.android.sourceSets.androidTest.java.setSrcDirs([new File(project.projectDir, 'src/releaseSmoke/java')])
+        project.android.sourceSets.androidTest.manifest.srcFile(new File(project.projectDir, 'src/releaseSmoke/AndroidManifest.xml'))
+    }
+}

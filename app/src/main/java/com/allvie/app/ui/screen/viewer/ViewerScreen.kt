@@ -204,8 +204,9 @@ class ViewerViewModel @Inject constructor(
         ViewerUiState(
             file = file,
             isLoading = file.uriString.isNotBlank() &&
-                (file.category == FileCategory.TEXT || file.category == FileCategory.OFFICE),
-            error = if (file.uriString.isBlank()) "The selected file is no longer available." else null
+                (file.category == FileCategory.TEXT || file.category == FileCategory.OFFICE ||
+                    file.category == FileCategory.PDF),
+            error = if (file.uriString.isBlank()) ExternalFileImporter.SELECTED_FILE_NOT_FOUND else null
         )
     )
     val uiState: StateFlow<ViewerUiState> = _uiState.asStateFlow()
@@ -213,10 +214,25 @@ class ViewerViewModel @Inject constructor(
     init {
         if (file.uriString.isNotBlank()) {
             importer.retain(file.uriString)
-            when (file.category) {
-                FileCategory.TEXT -> loadTextContent()
-                FileCategory.OFFICE -> loadOfficeContent()
-                else -> Unit
+            viewModelScope.launch {
+                val available = fileRepository.isFileAccessible(file.uriString)
+                if (!available) {
+                    _uiState.value = _uiState.value.copy(
+                        textContent = null,
+                        tableRows = emptyList(),
+                        slides = emptyList(),
+                        documentPageCount = 0,
+                        isLoading = false,
+                        error = ExternalFileImporter.SELECTED_FILE_NOT_FOUND
+                    )
+                    return@launch
+                }
+                when (file.category) {
+                    FileCategory.TEXT -> loadTextContent()
+                    FileCategory.OFFICE -> loadOfficeContent()
+                    FileCategory.PDF -> _uiState.value = _uiState.value.copy(isLoading = false, error = null)
+                    else -> Unit
+                }
             }
         }
     }
@@ -225,9 +241,10 @@ class ViewerViewModel @Inject constructor(
     fun onContentOpened() {
         if (recentRecorded || file.uriString.isBlank()) return
         recentRecorded = true
+        val recording = historyRepository.recordRecent(file)
         viewModelScope.launch {
             try {
-                historyRepository.addRecent(file)
+                recording.await()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

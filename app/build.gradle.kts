@@ -14,8 +14,8 @@ android {
         applicationId = "com.allvie.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "4.1"
+        versionCode = 6
+        versionName = "4.2"
         resValue("string", "app_name", "AllVie")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

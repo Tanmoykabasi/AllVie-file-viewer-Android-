@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Xml
 import androidx.documentfile.provider.DocumentFile
 import com.allvie.app.domain.model.FileCategory
@@ -44,6 +45,16 @@ import kotlinx.coroutines.withContext
 class FileRepository @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
+
+    private val identityResolver = FileIdentityResolver(context)
+
+    /** Resolves identity tokens for comparing files opened from Files and outside the app. */
+    internal suspend fun identityTokens(uriString: String): Set<String> =
+        identityResolver.identityTokens(uriString)
+
+    /** Returns the scanned reference for [uriString] when a verified match exists. */
+    internal suspend fun findScannedFile(uriString: String): FileItem? =
+        identityResolver.findScannedFile(uriString)
 
     private enum class OfficeReader {
         DOC,
@@ -294,10 +305,414 @@ class FileRepository @Inject constructor(
             else -> "application/octet-stream"
         }
     }
+    suspend fun isFileAccessible(uriString: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(uriString)
+            when (uri.scheme?.lowercase(Locale.ROOT)) {
+                "file" -> File(uri.path.orEmpty()).let { it.isFile && it.canRead() }
+                "content" -> contentResolverCanRead(uri)
+                else -> false
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun contentResolverCanRead(uri: Uri): Boolean {
+        runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { return true }
+        }
+        return runCatching { context.contentResolver.openInputStream(uri)?.use { true } ?: false }
+            .getOrDefault(false)
+    }
+
+    /** Result of resolving a stored file reference against the original URI. */
+    enum class FileDetailState { PRESENT, MISSING, UNAVAILABLE }
+
+    private enum class ProviderOpenResult { READABLE, NOT_FOUND, DENIED, ERROR }
+
+    private enum class MetadataLookup {
+        FOUND,
+        ABSENT,
+        FAILED
+    }
+
+    private data class ContentMetadata(
+        var name: String? = null,
+        var mime: String = "",
+        var size: Long = 0L,
+        var modified: Long = 0L,
+        var pathLabel: String = ""
+    )
+
+    /**
+     * Fetches details for a URI without caching them. A file that is not found or no longer
+     * exists is MISSING; providers that can still open the document are PRESENT; permission,
+     * timeout, and storage failures are UNAVAILABLE so callers keep the reference.
+     */
+    suspend fun resolveFileDetails(uriString: String): Pair<FileDetailState, FileItem?> =
+        withContext(Dispatchers.IO) {
+            try {
+                resolveFileDetailsUnsafe(uriString)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                FileDetailState.UNAVAILABLE to null
+            }
+        }
+
+    private fun resolveFileDetailsUnsafe(uriString: String): Pair<FileDetailState, FileItem?> {
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            ?: return FileDetailState.MISSING to null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme.isNullOrBlank()) return FileDetailState.MISSING to null
+
+        if (scheme == "file") {
+            val path = uri.path
+            if (path.isNullOrBlank()) return FileDetailState.MISSING to null
+            val local = File(path)
+            // Without storage permission or while shared storage is unmounted, exists() can
+            // report false for a file that is still present. Treat that as temporary.
+            if (!canInspectLocalFile(local)) return FileDetailState.UNAVAILABLE to null
+            if (!local.exists()) return FileDetailState.MISSING to null
+            if (!local.isFile) return FileDetailState.MISSING to null
+            if (!local.canRead()) return FileDetailState.UNAVAILABLE to null
+            val name = local.name
+            val mime = mimeTypeFromExtension(local.extension.lowercase(Locale.ROOT))
+            val category = FileCategory.from(mime, name)
+            return FileDetailState.PRESENT to FileItem(
+                uriString = uriString,
+                displayName = name,
+                mimeType = mime,
+                category = category ?: FileCategory.ALL,
+                size = local.length().coerceAtLeast(0L),
+                lastModified = local.lastModified().coerceAtLeast(0L),
+                pathLabel = normalizePathLabel(local.absolutePath)
+            )
+        }
+
+        if (scheme != "content") return FileDetailState.MISSING to null
+
+        // A missing provider row on unmounted shared storage is temporary, not a deletion.
+        if (isExternalContentUri(uri) && Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) {
+            return FileDetailState.UNAVAILABLE to null
+        }
+
+        val metadata = ContentMetadata()
+        val lookup = queryContentMetadata(uri, metadata)
+        val openResult = tryOpenContentUri(uri)
+
+        return when (openResult) {
+            ProviderOpenResult.READABLE -> {
+                val name = resolveContentName(uri, metadata)
+                if (name == null) {
+                    // The stream opened, so the file exists even when the name is unknown.
+                    val fallbackName = decodeUriName(uri) ?: "Document"
+                    FileDetailState.PRESENT to FileItem(
+                        uriString = uriString,
+                        displayName = fallbackName,
+                        mimeType = metadata.mime,
+                        category = FileCategory.from(metadata.mime, fallbackName) ?: FileCategory.ALL,
+                        size = metadata.size,
+                        lastModified = metadata.modified,
+                        pathLabel = metadata.pathLabel.ifBlank { "External file" }
+                    )
+                } else {
+                    val mime = metadata.mime.ifBlank {
+                        mimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
+                    }
+                    val category = FileCategory.from(mime, name)
+                    FileDetailState.PRESENT to FileItem(
+                        uriString = uriString,
+                        displayName = name,
+                        mimeType = mime,
+                        category = category ?: FileCategory.ALL,
+                        size = metadata.size,
+                        lastModified = metadata.modified,
+                        pathLabel = metadata.pathLabel.ifBlank { "External file" }
+                    )
+                }
+            }
+
+            ProviderOpenResult.DENIED,
+            ProviderOpenResult.ERROR -> {
+                // A third-party provider URI with no live or persisted read grant cannot be
+                // reopened once its temporary grant is gone (e.g. browser FileProvider links).
+                // Keep the dead entry only when the denial might be a temporary permission issue.
+                if (openResult == ProviderOpenResult.DENIED &&
+                    lookup == MetadataLookup.FAILED &&
+                    !isExternalContentUri(uri) &&
+                    !hasActiveReadGrant(uri)
+                ) {
+                    FileDetailState.MISSING to null
+                } else {
+                    FileDetailState.UNAVAILABLE to metadata.toFileItem(uriString, uri)
+                }
+            }
+
+            ProviderOpenResult.NOT_FOUND -> when (lookup) {
+                // The provider still lists a row, so the open failure is likely temporary
+                // (permission grant lost for this process, provider busy, or storage issue).
+                MetadataLookup.FOUND -> FileDetailState.UNAVAILABLE to metadata.toFileItem(uriString, uri)
+                MetadataLookup.ABSENT -> {
+                    // Without any read access (storage permission revoked, volume unmounted,
+                    // grant lost) an empty lookup is expected and must not prune the entry.
+                    if (canAttemptContentRead(uri)) {
+                        FileDetailState.MISSING to null
+                    } else {
+                        FileDetailState.UNAVAILABLE to null
+                    }
+                }
+                // Unknown provider behavior: keep the reference rather than risk deleting it,
+                // unless it is a third-party provider URI with no active grant. Such a URI can
+                // never open again once its temporary grant is gone (e.g. browser cache links).
+                MetadataLookup.FAILED -> {
+                    if (!isExternalContentUri(uri) && !hasActiveReadGrant(uri)) {
+                        FileDetailState.MISSING to null
+                    } else {
+                        FileDetailState.UNAVAILABLE to null
+                    }
+                }
+            }
+        }
+    }
+
+    private fun queryContentMetadata(uri: Uri, metadata: ContentMetadata): MetadataLookup {
+        val resolver = context.contentResolver
+        val optional = arrayOf(
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.RELATIVE_PATH
+        )
+
+        val standard = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val lookup = try {
+            resolver.query(uri, standard, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return MetadataLookup.ABSENT
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                    metadata.name = cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }
+                }
+                if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                    metadata.size = cursor.getLong(sizeIndex).coerceAtLeast(0L)
+                }
+                MetadataLookup.FOUND
+            } ?: MetadataLookup.FAILED
+        } catch (_: SecurityException) {
+            return MetadataLookup.FAILED
+        } catch (failure: java.io.FileNotFoundException) {
+            return MetadataLookup.ABSENT
+        } catch (failure: Exception) {
+            return if (isUnknownDocumentError(failure)) MetadataLookup.ABSENT else MetadataLookup.FAILED
+        }
+        if (lookup != MetadataLookup.FOUND) return lookup
+
+        // Optional columns are best effort; providers that reject them still yield a result.
+        runCatching {
+            resolver.query(uri, optional, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val mimeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                    val modifiedIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val pathIndex = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    if (mimeIndex >= 0 && !cursor.isNull(mimeIndex)) {
+                        metadata.mime = cursor.getString(mimeIndex).orEmpty()
+                    }
+                    if (modifiedIndex >= 0 && !cursor.isNull(modifiedIndex)) {
+                        metadata.modified = cursor.getLong(modifiedIndex).let { if (it > 0) it * 1000 else 0L }
+                    }
+                    if (pathIndex >= 0 && !cursor.isNull(pathIndex)) {
+                        metadata.pathLabel = normalizePathLabel(cursor.getString(pathIndex), fallback = "External file")
+                    }
+                }
+            }
+        }
+        return MetadataLookup.FOUND
+    }
+
+    private fun isUnknownDocumentError(failure: Exception): Boolean {
+        var current: Throwable? = failure
+        while (current != null) {
+            if (current is java.io.FileNotFoundException) return true
+            val message = current.message.orEmpty()
+            if (message.contains("unknown document", ignoreCase = true) ||
+                message.contains("unknown uri", ignoreCase = true) ||
+                message.contains("no longer exists", ignoreCase = true) ||
+                message.contains("no such file", ignoreCase = true)
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun resolveContentName(uri: Uri, metadata: ContentMetadata): String? {
+        metadata.name?.takeIf { it.isNotBlank() }?.let { return it }
+        val document = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
+        val documentName = document?.name?.takeIf { it.isNotBlank() }
+        if (documentName != null) {
+            metadata.name = documentName
+            if (metadata.mime.isBlank()) metadata.mime = document.type.orEmpty()
+            if (metadata.size == 0L) metadata.size = document.length().coerceAtLeast(0L)
+            if (metadata.modified == 0L) metadata.modified = document.lastModified().coerceAtLeast(0L)
+            return documentName
+        }
+        return decodeUriName(uri)
+    }
+
+    private fun decodeUriName(uri: Uri): String? {
+        return uri.lastPathSegment
+            ?.substringAfterLast('/')
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun ContentMetadata.toFileItem(uriString: String, uri: Uri): FileItem? {
+        val fallbackName = decodeUriName(uri) ?: "Document"
+        val resolvedName = name?.takeIf { it.isNotBlank() } ?: fallbackName
+        val resolvedMime = mime.ifBlank {
+            mimeTypeFromExtension(resolvedName.substringAfterLast('.', "").lowercase(Locale.ROOT))
+        }
+        return FileItem(
+            uriString = uriString,
+            displayName = resolvedName,
+            mimeType = resolvedMime,
+            category = FileCategory.from(resolvedMime, resolvedName) ?: FileCategory.ALL,
+            size = size,
+            lastModified = modified,
+            pathLabel = pathLabel.ifBlank { "External file" }
+        )
+    }
+
+    private fun tryOpenContentUri(uri: Uri): ProviderOpenResult {
+        return try {
+            val descriptor = context.contentResolver.openAssetFileDescriptor(uri, "r")
+            if (descriptor != null) {
+                descriptor.close()
+                ProviderOpenResult.READABLE
+            } else {
+                val stream = context.contentResolver.openInputStream(uri)
+                if (stream != null) {
+                    stream.close()
+                    ProviderOpenResult.READABLE
+                } else {
+                    ProviderOpenResult.NOT_FOUND
+                }
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: SecurityException) {
+            ProviderOpenResult.DENIED
+        } catch (_: java.io.FileNotFoundException) {
+            ProviderOpenResult.NOT_FOUND
+        } catch (failure: Exception) {
+            if (isUnknownDocumentError(failure)) ProviderOpenResult.NOT_FOUND else ProviderOpenResult.ERROR
+        }
+    }
+
+    /**
+     * True when the app currently holds a live or persisted read grant for this content URI.
+     * Used to distinguish a temporary permission block (keep the reference) from a lost
+     * provider grant that can never be used again (prune the dead reference).
+     */
+    private fun hasActiveReadGrant(uri: Uri): Boolean {
+        val explicitGrant = runCatching {
+            context.checkCallingOrSelfUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (explicitGrant) return true
+        return runCatching {
+            context.contentResolver.persistedUriPermissions.any { permission ->
+                permission.isReadPermission && permission.uri == uri
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun isExternalContentUri(uri: Uri): Boolean {
+        val authority = uri.authority
+        return authority == MediaStore.AUTHORITY ||
+            authority == "com.android.providers.media.documents" ||
+            authority == "com.android.externalstorage.documents" ||
+            authority == "com.android.providers.downloads.documents"
+    }
+
+    /**
+     * True when the app could currently read this content URI if the document existed.
+     * Used to avoid treating "no permission" or "unmounted storage" as a deleted file.
+     */
+    private fun canAttemptContentRead(uri: Uri): Boolean {
+        val explicitGrant = runCatching {
+            context.checkCallingOrSelfUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (explicitGrant) return true
+
+        val persistedGrant = runCatching {
+            context.contentResolver.persistedUriPermissions.any { permission ->
+                permission.isReadPermission && permission.uri == uri
+            }
+        }.getOrDefault(false)
+        if (persistedGrant) return true
+
+        // For a third-party provider we need a live or persisted grant to conclude the
+        // document is truly gone; without one, an empty lookup may simply mean no access.
+        if (!isExternalContentUri(uri)) return false
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return false
+        return hasSharedStorageReadAccess()
+    }
+
+    private fun hasSharedStorageReadAccess(): Boolean {
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return false
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> Environment.isExternalStorageManager()
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> Environment.isExternalStorageLegacy()
+            else -> context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun canInspectLocalFile(file: File): Boolean {
+        val path = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        val appOwnedRoots = buildList {
+            add(context.filesDir)
+            add(context.cacheDir)
+            add(context.noBackupFilesDir)
+            add(context.codeCacheDir)
+            context.getExternalFilesDirs(null).filterNotNull().forEach { add(it) }
+            context.getExternalCacheDirs().filterNotNull().forEach { add(it) }
+        }
+        if (appOwnedRoots.any { root ->
+                val rootPath = runCatching { root.canonicalPath }.getOrElse { root.absolutePath }
+                path == rootPath || path.startsWith(rootPath + File.separator)
+            }
+        ) {
+            return true
+        }
+
+        // A removable or unmounted volume hides its files; that is temporary, not a deletion.
+        val volumeMounted = runCatching {
+            val storageManager = context.getSystemService(android.os.storage.StorageManager::class.java)
+            val volumes = storageManager?.storageVolumes.orEmpty()
+            val matching = volumes.filter { volume ->
+                val dir = volume.directory?.absolutePath ?: return@filter false
+                val dirPath = runCatching { File(dir).canonicalPath }.getOrElse { dir }
+                path == dirPath || path.startsWith(dirPath + File.separator)
+            }
+            matching.isEmpty() || matching.any { it.state == Environment.MEDIA_MOUNTED }
+        }.getOrDefault(true)
+        if (!volumeMounted) return false
+
+        // Shared storage may hide files while the app lacks storage permission. That is
+        // temporary too and must not prune Recents entries.
+        return hasSharedStorageReadAccess()
+    }
+
     suspend fun loadTextContent(uriString: String, maxBytes: Int = 512 * 1024): String = withContext(Dispatchers.IO) {
         val bytes = openInputStream(Uri.parse(uriString))?.use { input ->
             input.readPreviewBytes(maxBytes + 1)
-        } ?: throw IOException("Unable to read this text file.")
+        } ?: throw IOException("Selected file not found.")
 
         val truncated = bytes.size > maxBytes
         val text = decodeTextBytes(bytes, min(bytes.size, maxBytes), truncated)
